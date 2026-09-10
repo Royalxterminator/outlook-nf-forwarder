@@ -2129,4 +2129,4 @@ if __name__ == '__main__':
     storage.load_renewal_decisions()
     storage.load_admin_expiry_permissions()
     port = int(os.environ.get('PORT') or os.environ.get('FLASK_PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=False)
+    app.run(host='0.0.0.0', port=port, debug=False, threaded=True, use_reloader=False)
