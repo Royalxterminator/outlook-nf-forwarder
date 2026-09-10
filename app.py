@@ -492,7 +492,7 @@ def inject_globals():
     # API base URL from environment or fallback to request host
     api_base_url = os.environ.get('PUBLIC_API_URL', request.host_url.rstrip('/'))
     return {
-        'app_name': 'Netflix Access Bot',
+        'app_name': 'Netflix Access Web',
         'current_user': user,
         'is_admin_user': user and user['role'] in ('admin', 'super_admin'),
         'is_super_admin_user': user and user['role'] == 'super_admin',
