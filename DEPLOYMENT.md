@@ -1,307 +1,243 @@
-# Unified Telegram/Web email administration
+# 🚀 Deployment Guide — Netflix Access Web on Railway
 
-After deployment, the super-admin can manage Telegram and Web-only accounts
-from the Telegram Email Management panel. Web accounts use `web_<id>` target
-identifiers. Keep the Web assignment store and the Telegram assignment store
-on the same persistent volume/database configuration so cross-backend
-duplicate detection and expiry management see the complete account set.
-
-# 🚀 Deployment Guide - Run Your Bot 24/7 in the Cloud
-
-Your bot is ready to deploy! This guide shows you how to run it on **Railway** (recommended) or **Heroku**.
+This guide covers deploying **Netflix Access Web** to **Railway** (recommended,
+$5/month free credit for new users), including environment variables, persistent
+storage, a custom domain, and the fixes for common "Application failed to
+respond" / 502 errors.
 
 ---
 
-## Why Deploy to Cloud?
+## 🏗️ Runtime Overview
 
-- ✅ Bot runs 24/7 (even if your computer is off)
-- ✅ Free tier available ($5-7/month after free credits)
-- ✅ Easy updates and automatic restarts
-- ✅ Professional hosting (good uptime)
+- **Server:** Gunicorn (production WSGI) via the `Procfile`
+- **Entry point:** `app:app` — the Flask app in `app.py`
+- **Port:** Gunicorn binds to Railway's `$PORT` automatically
+- **Data:** SQLite + JSON on a persistent volume mounted at `/data`
+- **Mode:** web-only by default; add `BOT_TOKEN`/`ADMIN_ID` for the Telegram bot
 
 ---
 
 ## 📋 Prerequisites
 
-Before deploying, you need:
-
-1. **Git installed** - [git-scm.com](https://git-scm.com)
-2. **GitHub account** - [github.com](https://github.com) (free)
-3. **Your project on GitHub**
-4. **All credentials ready** (BOT_TOKEN, EMAIL credentials, etc.)
+1. **Git** installed and configured
+2. A **GitHub** account and an empty repository
+3. Your **Microsoft Entra app registration** values (see
+   [MICROSOFT_SETUP.md](MICROSOFT_SETUP.md)) — required for mailbox login
+4. Credentials ready: `FLASK_SECRET_KEY`, `MAILBOX_ENCRYPTION_KEY`,
+   `WEB_ADMIN_USERNAME`, `WEB_ADMIN_PASSWORD`
 
 ---
 
-## Option 1: Railway (⭐ Recommended - Easiest)
-
-Railway is the easiest option. New users get $5 free credit/month!
-
-### Step 1: Push Code to GitHub
+## Step 1 — Push the Code to GitHub
 
 ```bash
-# Initialize git (if not already done)
 git init
-
-# Add all files
 git add .
-
-# Commit
-git commit -m "Initial bot setup"
-
-# Create GitHub repo at github.com/new
-
-# Add GitHub as remote
-git remote add origin https://github.com/YOUR_USERNAME/gmail-bot.git
-
-# Push code
+git commit -m "Initial commit"
 git branch -M main
+git remote add origin https://github.com/YOUR_USERNAME/REPO.git
 git push -u origin main
 ```
 
-### Step 2: Connect Railway to GitHub
-
-1. Go to [railway.app](https://railway.app)
-2. Click **"New Project"** or **"Deploy from GitHub"**
-3. Sign up with GitHub
-4. Select your repo (`gmail-bot`)
-5. Railway auto-detects Python + creates environment
-
-### Step 3: Add Environment Variables
-
-Railway reads your `.env` file. Add these variables:
-
-1. Click **"Variables"** tab
-2. Click **"+ Add Variable"**
-3. Add each from your `.env`:
-
-```
-BOT_TOKEN          → your token here
-ADMIN_ID           → your user ID
-FLASK_SECRET_KEY   → generated secret
-SESSION_COOKIE_SECURE → true when serving the dashboard over HTTPS
-WEB_ADMIN_USERNAME → admin
-WEB_ADMIN_PASSWORD → a strong unique password (required)
-FLASK_PORT         → 5000
-MAILBOX_ENCRYPTION_KEY → long random string (encrypts OAuth tokens)
-MICROSOFT_CLIENT_ID → Entra app registration ID
-MICROSOFT_CLIENT_SECRET → Entra client secret (never commit)
-MICROSOFT_TENANT_ID → common
-MICROSOFT_REDIRECT_URI → https://your-app.up.railway.app/auth/microsoft/callback
-```
-
-### Step 4: Deploy
-
-1. Click **"Deploy"** button
-2. Wait for build to complete (~2 minutes)
-3. See the deployment URL at the top
-
-### Step 5: Test It
-
-- **Telegram Bot:** Message your bot `/start` (should work!)
-- **Web Dashboard:** Go to the Railway URL (shown in dashboard)
-  - Login with the values configured in `WEB_ADMIN_USERNAME` and `WEB_ADMIN_PASSWORD`.
-
-### Step 6: View Logs
-
-Click **"Logs"** to see bot output and debug issues:
-
-```
-[2024-01-15 10:30:45] Bot is polling...
-[2024-01-15 10:30:46] Flask server running...
-```
-
-### 🎉 Done! Your bot is live!
+`.env`, SQLite files, and secrets are already ignored via `.gitignore`.
 
 ---
 
-## Option 2: Heroku (Free Tier Removed, Not Recommended)
+## Step 2 — Create the Railway Service
 
-⚠️ **Note:** Heroku discontinued free tier in November 2022. Paid plans start at $7/month.
+1. Go to [railway.app](https://railway.app) and sign in with GitHub
+2. **New Project → Deploy from GitHub repo** → select your repo
+3. Railway auto-detects Python, installs `requirements.txt`, and runs the
+   `Procfile`:
 
-If you still want to use Heroku:
+   ```text
+   web: gunicorn app:app --workers 2 --threads 4 --timeout 120 --bind 0.0.0.0:${PORT:-8000}
+   ```
 
-### Step 1: Set Up Heroku CLI
+   This makes Gunicorn bind to Railway's `PORT` automatically — do **not** use
+   Flask's development server for production.
 
-```bash
-# Download from: heroku.com/products/heroku-cli
+---
 
-# Login to Heroku
-heroku login
+## Step 3 — Generate a Public Domain
 
-# Create new app
-heroku create gmail-forwarding-bot
-```
+1. Open the service → **Settings → Networking**
+2. Click **Generate Domain** → you get e.g.
+   `https://outlook-nf-forwarder-production.up.railway.app`
+3. Note the exact URL — you'll use it for `PUBLIC_API_URL` and
+   `MICROSOFT_REDIRECT_URI`.
 
-### Step 2: Set Environment Variables
+---
 
-```bash
-heroku config:set BOT_TOKEN=your_token_here
-heroku config:set ADMIN_ID=your_id
-heroku config:set FLASK_SECRET_KEY=generated_key
-heroku config:set WEB_ADMIN_USERNAME=admin
-heroku config:set WEB_ADMIN_PASSWORD=your-strong-unique-password
-```
+## Step 4 — Add Environment Variables
 
-### Step 3: Deploy
+Open **Variables** → **+ Add Variable**. These are required:
 
-```bash
-git push heroku main
-```
+| Variable | Value |
+|---|---|
+| `FLASK_SECRET_KEY` | long random string — `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `WEB_ADMIN_USERNAME` | e.g. `admin` |
+| `WEB_ADMIN_PASSWORD` | strong unique password |
+| `MAILBOX_ENCRYPTION_KEY` | long random string (32+ chars) — encrypts OAuth tokens |
+| `SESSION_COOKIE_SECURE` | `true` (Railway serves HTTPS) |
+| `PUBLIC_API_URL` | `https://your-app.up.railway.app` (your Railway URL or custom domain) |
+| `RAILWAY_VOLUME_MOUNT_PATH` | `/data` (must match the volume mount path) |
 
-### Step 4: View Logs
+Required for Outlook / Microsoft mailbox login:
 
-```bash
-heroku logs --tail
+| Variable | Value |
+|---|---|
+| `MICROSOFT_CLIENT_ID` | Application (client) ID from your Entra app registration |
+| `MICROSOFT_CLIENT_SECRET` | Client secret **Value** from Entra (shown only once) |
+| `MICROSOFT_TENANT_ID` | `common` |
+| `MICROSOFT_REDIRECT_URI` | `https://your-app.up.railway.app/auth/microsoft/callback` — must **exactly** match the URI registered in Entra |
+
+Optional:
+
+| Variable | Value |
+|---|---|
+| `BOT_TOKEN` | Telegram bot token (from @BotFather) — enables the Telegram bot |
+| `ADMIN_ID` | Your numeric Telegram user ID |
+| `ADMIN_CHANNEL_ID` | Telegram channel ID for notifications (optional) |
+| `MAX_EMAILS_PER_MESSAGE` | `20` |
+| `MAX_ADMIN_EMAILS_PER_MESSAGE` | `500` |
+| `CACHE_TTL` | `300` |
+| `USE_PREMIUM_EMOJI` / `USE_PREMIUM_INLINE_BUTTONS` | `false` |
+
+> Do **not** set `PORT` — Railway sets it automatically and Gunicorn binds to
+> it. The port shown in **Networking** must equal the app's `PORT` (see the
+> troubleshooting section below).
+
+You can promote variables to **shared variables** (Project Settings) so
+multiple services stay in sync.
+
+---
+
+## Step 5 — Add Persistent Storage
+
+The app must persist its SQLite database and JSON state, otherwise everything
+resets on every restart.
+
+1. Open the service → **Settings → Volumes → Add Volume**
+2. **Mount path:** `/data` (this must equal `RAILWAY_VOLUME_MOUNT_PATH`)
+3. **Size:** 1 GB (enough for this workload)
+
+After deploy, the logs should show:
+
+```text
+SQLite database ready at: /data/email_bot.sqlite3
+Data directory is writable and configured at: /data
 ```
 
 ---
 
-## Option 3: Other Platforms
+## Step 6 — Deploy & Verify
 
-### **Render.com** (Free tier with limitations)
+1. The service builds automatically. Open **Deployments → View Logs** and
+   confirm Gunicorn started:
 
-1. Go to [render.com](https://render.com)
-2. Create account → New Web Service
-3. Connect GitHub repo
-4. Set environment variables
-5. Deploy!
+   ```text
+   [INFO] Starting gunicorn 26.2.0
+   [INFO] Listening at: http://0.0.0.0:8080
+   [INFO] Booting worker with pid: 2
+   ```
 
-**Pros:** Simple UI, good documentation  
-**Cons:** Free tier has limited resources
-
-### **Replit** (Educational, not production)
-
-1. Go to [replit.com](https://replit.com)
-2. Import from GitHub
-3. Add secrets (environment variables)
-4. Click "Run"
-
-**Pros:** Interactive, good for learning  
-**Cons:** Slow for production, can't run background tasks easily
+2. Open your Railway URL → the public **search** page should load.
+3. Log in at `/login` with `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD`.
+4. In **Configure Outlook** (`/mailboxes`), click **Sign in with Microsoft** to
+   connect a mailbox, then map your custom domains to it.
 
 ---
 
-## 🔄 Update Your Bot (After Deployment)
+## Step 7 — Custom Domain (e.g. `vistaraapex.com`)
 
-### To update code on Railway:
+1. Railway → **Settings → Networking → Custom Domain** → add your domain
+2. Railway shows the target and DNS records. At your DNS provider add:
+
+   | Type | Host | Value |
+   |---|---|---|
+   | `CNAME` | `@` (root) | `your-app.up.railway.app` |
+   | `CNAME` | `www` | `your-app.up.railway.app` |
+
+   If the provider doesn't support root CNAMEs, use Cloudflare (CNAME
+   flattening) or the A records Railway displays.
+3. Railway auto-issues an SSL certificate once DNS propagates.
+4. Update the variables to use the custom domain and redeploy:
+   - `PUBLIC_API_URL=https://vistaraapex.com`
+   - `MICROSOFT_REDIRECT_URI=https://vistaraapex.com/auth/microsoft/callback`
+5. Add the same redirect URI in **Entra → App registration → Authentication**.
+6. Make sure the custom domain's target port matches the app's `PORT` (usually
+   `8080` — see troubleshooting).
+
+---
+
+## 🔄 Updating the App
+
+Railway auto-redeploys on every push to `main`:
 
 ```bash
-# Make changes locally
-# ... edit files ...
-
-# Commit and push
 git add .
-git commit -m "Update bot features"
+git commit -m "Your change"
 git push origin main
 ```
 
-Railway automatically redeploys when you push! 🎉
+---
+
+## 🚨 Troubleshooting
+
+### "Application failed to respond" / 502 Bad Gateway
+
+- **Port mismatch (most common):** the app binds to Railway's `PORT` (check
+  logs — usually `8080`), but the Networking/custom-domain port is set to
+  something else (e.g. `8067`). Make the Networking target port **equal** the
+  app's `PORT`.
+- **Development server:** ensure the start command / Procfile uses Gunicorn
+  (not `python app.py`). The Flask dev server is single-threaded and times out
+  behind Railway's proxy. Check the log for `Starting gunicorn`.
+- **Old build:** if the log still shows "This is a development server", Railway
+  is running old code. Deploy from the latest commit on `main` (Deploy →
+  repository → latest commit).
+- **Custom domain not live yet:** DNS can take minutes/hours to propagate.
+  Test the Railway `*.up.railway.app` URL first — if it loads, the app is fine
+  and only the domain/DNS needs attention.
+
+### Build failed
+
+- Check the build log for errors.
+- Verify `requirements.txt` is at the repo root.
+- Run `python -m py_compile app.py` locally to catch syntax errors.
+
+### Data resets on every deploy
+
+- The volume is missing or the mount path doesn't match
+  `RAILWAY_VOLUME_MOUNT_PATH=/data`.
+
+### Mailbox sign-in fails after deploy
+
+- `MICROSOFT_REDIRECT_URI` must exactly match the Entra redirect URI
+  (including `https`, no trailing slash, correct domain).
+- All of `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET`,
+  `MICROSOFT_REDIRECT_URI`, and `MAILBOX_ENCRYPTION_KEY` must be set.
 
 ---
 
-## 📊 Monitoring Your Deployed Bot
+## 💰 Cost
 
-### Railway Dashboard:
-
-- **Deployments:** See all versions
-- **Logs:** Watch what's happening in real-time
-- **Metrics:** CPU usage, memory, network
-- **Variables:** Change settings without redeploying
-
-### Check Bot Status:
-
-Send your bot `/status` command:
-```
-Bot running since: 2024-01-15 10:30:00
-Uptime: 48 hours
-Users online: 12
-Memory usage: 85MB
-```
+| Service | Free tier |
+|---|---|
+| **Railway** | $5/month credit (paid plans start ~$5/month) |
 
 ---
 
-## 🚨 Common Deployment Issues
+## ✅ Production Checklist
 
-### Issue: "Build Failed"
-
-**Solution:**
-1. Check Railway logs for error message
-2. Make sure `requirements.txt` is in root folder
-3. Verify no syntax errors: `python -m py_compile app.py`
-4. Push fix and redeploy: `git push origin main`
-
-### Issue: "Bot doesn't respond after deployment"
-
-**Solution:**
-1. Check BOT_TOKEN is correct in Environment Variables
-2. Check ADMIN_ID is your actual Telegram ID
-3. View logs: `Logs` tab in Railway
-4. Make sure bot was running: Look for "Bot is polling..." message
-
-### Issue: "502 Bad Gateway" on web dashboard
-
-**Solution:**
-1. Bot might be starting. Wait 30 seconds.
-2. Check FLASK_PORT is set to 5000
-3. Check FLASK_SECRET_KEY is set in variables
-4. View logs to see error
-
-### Issue: "Database errors" or "Can't save data"
-
-**Solution:**
-1. Make sure DATA_DIR folder exists (auto-created)
-2. Check file permissions
-3. For Railway: Use `/tmp` or Railway's persistent storage
-4. Check logs for specific database errors
-
----
-
-## 🔐 Production Checklist
-
-Before going live:
-
-- [ ] Set `WEB_ADMIN_PASSWORD` to a strong unique value
-- [ ] Generate new `FLASK_SECRET_KEY` (don't use example)
-- [ ] Generate a `MAILBOX_ENCRYPTION_KEY` (don't use example)
-- [ ] Make sure `.env` is in `.gitignore` (don't commit secrets!)
-- [ ] Connect mailboxes via **Configure Outlook** (see [MICROSOFT_SETUP.md](MICROSOFT_SETUP.md))
-- [ ] Test bot on Telegram
-- [ ] Test web dashboard with HTTPS (if using public URL)
-- [ ] Set up admin notifications channel (optional)
-- [ ] Test backup functionality
-- [ ] Monitor logs regularly
-
----
-
-## 💰 Cost Estimation
-
-| Service | Free Tier | Paid Tier |
-|---------|-----------|-----------|
-| **Railway** | $5/month credit | $0.50/GB RAM/month |
-| **Heroku** | Removed | $7+/month |
-| **Render** | Limited (100 hours/month) | $7+/month |
-| **Replit** | Yes | $7+/month |
-
-**Recommendation:** Railway is the best value for this bot.
-
----
-
-## 📞 Getting Help
-
-- Railway support: [railway.app/support](https://railway.app)
-- See deployment logs for specific errors
-- Check [README.md](README.md) for general troubleshooting
-- Check [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common issues
-
----
-
-## 🎓 Next Steps
-
-1. ✅ Deploy to Railway
-2. ✅ Test bot on Telegram
-3. ✅ Test web dashboard
-4. ✅ Monitor logs for issues
-5. ✅ Share bot with users!
-
-**Happy deploying!** 🚀
-
+- [ ] `WEB_ADMIN_PASSWORD` is strong and unique
+- [ ] Random `FLASK_SECRET_KEY` and `MAILBOX_ENCRYPTION_KEY`
+- [ ] `SESSION_COOKIE_SECURE=true`
+- [ ] Volume mounted at `/data`
+- [ ] `PUBLIC_API_URL` and `MICROSOFT_REDIRECT_URI` use the final domain
+- [ ] Entra redirect URI matches `MICROSOFT_REDIRECT_URI`
+- [ ] Gunicorn confirmed in logs (`Starting gunicorn`, `Listening at`)
+- [ ] Networking port matches the app's `PORT`
+- [ ] `.env` is never committed (check `.gitignore`)
+- [ ] Connected a mailbox in **Configure Outlook** and mapped domains
