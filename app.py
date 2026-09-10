@@ -2119,7 +2119,7 @@ def start_bot_worker():
     logger.info('Web-only mode: Telegram bot worker disabled.')
     return None
 
-if __name__ == '__main__':
+def init_runtime():
     storage.init_sqlite_database()
     storage.load_approved_users()
     storage.load_sub_admin_users()
@@ -2128,5 +2128,9 @@ if __name__ == '__main__':
     storage.load_web_user_email_assignments()
     storage.load_renewal_decisions()
     storage.load_admin_expiry_permissions()
+
+init_runtime()
+
+if __name__ == '__main__':
     port = int(os.environ.get('PORT') or os.environ.get('FLASK_PORT', 5000))
     app.run(host='0.0.0.0', port=port, debug=False, threaded=True, use_reloader=False)
