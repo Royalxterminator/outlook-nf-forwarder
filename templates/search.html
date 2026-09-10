@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Search · {{ app_name }}{% endblock %}
+{% block content %}
+<header class="page-head">
+  <div><p class="eyebrow">Email Lookup</p><h1>Email Search</h1><p class="page-subtitle">Choose a workflow, paste one or more addresses, and retrieve matching messages securely.</p></div>
+  {% if is_admin_user %}<a class="btn" href="{{ url_for('mailboxes_page') }}">⚙ Configure Outlook</a>{% endif %}
+</header>
+
+<section class="search-hero panel">
+  <form id="search-form" class="search-form" method="post">
+    <p class="search-hint">Paste any email address — no account or login required.</p>
+    <div class="category-grid">
+      {% for key, cat in categories.items() %}
+      <label class="category-card">
+        <input type="radio" name="category" value="{{ key }}" {% if loop.first %}checked{% endif %} data-protected="{{ 1 if cat.needs_code else 0 }}">
+        <span>{{ cat.icon }}</span><strong>{{ cat.label }}</strong>
+        {% if cat.needs_code %}<small class="cat-lock">🔒 code required</small>{% endif %}
+      </label>
+      {% endfor %}
+    </div>
+    <label class="full">Emails <small>Paste one or many emails (or a domain)</small><textarea name="emails" rows="7" placeholder="abc@example.com&#10;xyz@example.com&#10;example.com"></textarea></label>
+    <button class="btn btn-primary btn-glow" type="submit">Execute Search</button>
+  </form>
+  <div id="scanner" class="scanner hidden"><span></span></div>
+</section>
+
+<section class="results-grid" id="results"></section>
+{% endblock %}

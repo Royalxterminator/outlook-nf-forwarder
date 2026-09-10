@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Configure Outlook · {{ app_name }}{% endblock %}
+{% block content %}
+<header class="page-head">
+  <div><p class="eyebrow">Mailbox Integration</p><h1>Configure Outlook</h1><p class="page-subtitle">Connect Microsoft 365 / Outlook mailboxes with OAuth and map your custom domains to each mailbox. Searches are routed to the correct mailbox automatically.</p></div>
+  <a class="btn" href="{{ url_for('search_page') }}">Search inbox →</a>
+</header>
+
+<section class="panel">
+  <div class="panel-head"><h2>Microsoft OAuth</h2></div>
+  {% if ms_configured and encryption_ready %}
+    <p class="muted" style="margin-bottom:14px">Connect an Outlook / Microsoft 365 mailbox. You will be redirected to Microsoft's official sign-in page — this application never asks for or stores your Microsoft password.</p>
+    <a class="btn btn-primary btn-glow" href="{{ url_for('microsoft_oauth_start') }}">🔑 Sign in with Microsoft</a>
+  {% else %}
+    <div class="empty-state">
+      <span class="empty-icon">⚠</span>
+      <strong>Microsoft OAuth is not configured.</strong>
+      <span style="display:block;margin-top:8px">
+        {% if not ms_configured %}
+        Set these environment variables: <code>MICROSOFT_CLIENT_ID</code>, <code>MICROSOFT_CLIENT_SECRET</code>, <code>MICROSOFT_REDIRECT_URI</code>{% if not encryption_ready %} and <code>MAILBOX_ENCRYPTION_KEY</code>{% endif %}, then restart the service.
+        {% endif %}
+        {% if not encryption_ready and ms_configured %}
+        Set <code>MAILBOX_ENCRYPTION_KEY</code> (or <code>IMAP_ENCRYPTION_KEY</code>) so OAuth tokens can be stored encrypted.
+        {% endif %}
+      </span>
+    </div>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Active Outlook Connections</h2><span class="muted">{{ mailboxes|length }} configured</span></div>
+
+  {% if not mailboxes %}
+    <div class="empty-state"><span class="empty-icon">📬</span><strong>No mailboxes connected</strong>Use "Sign in with Microsoft" above to connect your first mailbox.</div>
+  {% else %}
+    {% for mb in mailboxes %}
+      {% set status_class = 'success' if mb.status == 'online' else ('warn' if mb.status in ('testing', 'offline') else 'danger') %}
+      <div class="mailbox-card">
+        <div class="mailbox-card-head">
+          <div>
+            <code>{{ mb.email }}</code>
+            <small class="muted">Microsoft 365 · OAuth {% if not mb.enabled %}· disabled{% endif %}</small>
+          </div>
+          <span class="badge {{ status_class }}">● {{ mb.status|capitalize }}</span>
+        </div>
+
+        <div class="mailbox-domains">
+          <strong>Domains</strong>
+          {% if mb.domains %}
+          <div class="domain-list">
+            {% for d in mb.domains %}
+            <span class="domain-chip">@{{ d.domain }}
+              <form method="post" action="{{ url_for('mailbox_remove_domain', mailbox_id=mb.id, domain_id=d.id) }}" class="inline-form chip-form">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <button class="chip-remove" title="Remove domain">×</button>
+              </form>
+            </span>
+            {% endfor %}
+          </div>
+          {% else %}
+          <p class="muted">No domains mapped yet. Add one below to route searches to this mailbox.</p>
+          {% endif %}
+          <form method="post" action="{{ url_for('mailbox_add_domain', mailbox_id=mb.id) }}" class="toolbar" style="margin:12px 0 0">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input name="domain" placeholder="domain.com" required>
+            <button class="btn btn-small">Add domain</button>
+          </form>
+        </div>
+
+        {% if mb.last_tested_at or mb.last_error %}
+        <div class="mailbox-meta muted">
+          {% if mb.last_tested_at %}<span>Last tested: {{ mb.last_tested_at }}</span>{% endif %}
+          {% if mb.last_error %}<span class="bad danger">Error: {{ mb.last_error }}</span>{% endif %}
+        </div>
+        {% endif %}
+
+        <div class="actions" style="margin-top:14px">
+          <form method="post" action="{{ url_for('mailbox_test', mailbox_id=mb.id) }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button class="btn btn-small">Test</button>
+          </form>
+          <form method="post" action="{{ url_for('mailbox_remove', mailbox_id=mb.id) }}" onsubmit="return confirm('Remove mailbox {{ mb.email }} and all its domain mappings? This also deletes the stored OAuth tokens.')">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button class="btn btn-small btn-danger">Remove</button>
+          </form>
+        </div>
+      </div>
+    {% endfor %}
+  {% endif %}
+</section>
+{% endblock %}

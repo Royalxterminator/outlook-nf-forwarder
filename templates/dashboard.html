@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · {{ app_name }}{% endblock %}
+{% block content %}
+<section class="page-hero">
+  <div class="hero-kicker"><span class="pulse"></span> Live control room</div>
+  <header class="page-head"><div><h1>Admin Dashboard</h1><p class="page-subtitle">Today's search activity from the public lookup — successes, failures, and the full audit trail.</p></div><span class="live-pill">Real-time</span></header>
+</section>
+
+<section class="stat-grid" id="stat-grid">
+  <div class="stat-card"><small>Total Searches Today</small><strong data-stat="total">{{ stats.total }}</strong><span class="metric-note">All searches</span></div>
+  <div class="stat-card good"><small>Success</small><strong data-stat="success">{{ stats.success }}</strong><span class="metric-note">Codes / links found</span></div>
+  <div class="stat-card danger"><small>Failures</small><strong data-stat="failures">{{ stats.failures }}</strong><span class="metric-note">Not found / errors</span></div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Audit Log</h2><a class="tiny-link" href="{{ url_for('logs_page') }}">View all</a></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>User</th><th>Email</th><th>Category</th><th>Status</th><th>Fetch</th><th>Time</th></tr></thead>
+      <tbody>
+      {% for item in recent_searches %}
+        <tr><td>{{ item.display_name }}</td><td>{{ item.email }}</td><td>{{ item.category }}</td><td><span class="badge {{ 'success' if item.status == 'success' else 'danger' }}">{{ 'Success' if item.status == 'success' else 'Failure' }}</span></td><td>{{ '%.2f'|format(item.fetch_time or 0) }}s</td><td>{{ item.created_at }}</td></tr>
+      {% else %}<tr><td colspan="6" class="muted">No searches yet.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}<script>window.enableDashboardRefresh = true;</script>{% endblock %}

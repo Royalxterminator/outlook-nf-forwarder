@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Create Account · {{ app_name }}{% endblock %}
+{% block content %}
+<section class="auth-card glow-card">
+  <div class="auth-logo">+</div>
+  <p class="eyebrow">Get started</p><h1>Create your workspace account.</h1>
+  <p>Your Web ID becomes your account identity. After registration, share it with an administrator to request access.</p>
+  <form method="post" class="form-grid">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <label>Full name<input name="full_name" required placeholder="Sai"></label>
+    <label>Username<input name="username" required minlength="3" placeholder="Sai123"></label>
+    <label>Telegram User ID (optional)<input name="telegram_id" inputmode="numeric" placeholder="2058821399"></label>
+    <label>Password<input type="password" name="password" required minlength="6" placeholder="At least 6 characters"></label>
+    <label>Confirm password<input type="password" name="confirm_password" required minlength="6"></label>
+    <button class="btn btn-primary" type="submit">Create account</button>
+  </form>
+  <p class="muted center">Already have account? <a href="{{ url_for('login') }}">Login</a></p>
+</section>
+{% endblock %}

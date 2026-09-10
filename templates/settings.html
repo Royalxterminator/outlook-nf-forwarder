@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Settings · {{ app_name }}{% endblock %}
+{% block content %}
+<header class="page-head">
+  <div><p class="eyebrow">System</p><h1>Settings</h1><p class="page-subtitle">Set an optional private access code per category and update your admin login password.</p></div>
+  <a class="btn btn-primary" href="{{ url_for('download_data') }}">⬇️ Download Data ZIP</a>
+</header>
+
+<section class="panel">
+  <div class="panel-head"><h2>Category Password Protection</h2><p>Each category has its own optional access code. Visitors must enter the code before using that button.</p></div>
+  {% for cat in categories %}
+  <div class="mailbox-card">
+    <div class="mailbox-card-head">
+      <div><strong>{{ cat.label }}</strong><small class="muted">Visitors must enter this code before searching.</small></div>
+      <span class="badge {{ 'success' if cat.enabled else 'warn' }}">{{ 'Enabled' if cat.enabled else 'Disabled' }}</span>
+    </div>
+    <form method="post" action="{{ url_for('settings_save') }}" style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:12px">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="category_protection">
+      <input type="hidden" name="category" value="{{ cat.key }}">
+      <label class="toggle-row" style="flex:1">
+        <span>Enabled<small>Require the code before this button can be used</small></span>
+        <input type="checkbox" name="enabled" {% if cat.enabled %}checked{% endif %}>
+        <i></i>
+      </label>
+      <button class="btn btn-small" type="submit">Save</button>
+    </form>
+    <form method="post" action="{{ url_for('settings_save') }}" style="display:flex;align-items:flex-end;gap:12px">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="set_category_code">
+      <input type="hidden" name="category" value="{{ cat.key }}">
+      <label style="flex:1;display:grid;gap:6px;color:#e7e7f0;font-weight:600">Private code<small class="muted">Setting it also turns protection on</small>
+        <input type="text" name="code" placeholder="{{ 'Change code' if cat.has_code else 'Set private code' }}">
+      </label>
+      <button class="btn btn-small" type="submit">{{ 'Change code' if cat.has_code else 'Set private code' }}</button>
+    </form>
+  </div>
+  {% endfor %}
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Change Admin Password</h2><p>Update the password you use to sign in to this admin panel.</p></div>
+  <form method="post" action="{{ url_for('change_admin_password') }}" class="settings-form" style="grid-template-columns:1fr;max-width:560px">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <label>Current password<input type="password" name="current_password" required></label>
+    <label>New password<input type="password" name="new_password" required></label>
+    <label>Confirm new password<input type="password" name="confirm_password" required></label>
+    <button class="btn btn-primary" type="submit">Update password</button>
+  </form>
+</section>
+{% endblock %}
