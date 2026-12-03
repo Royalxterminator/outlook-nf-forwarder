@@ -1,8 +1,9 @@
 """Netflix "payment on hold" monitor.
 
-Scans every connected Outlook mailbox for emails whose subject matches one of
-the configured *hold subjects*. Mailboxes that contain such an email are listed
-under the "Hold" category together with the date the check was made.
+Scans every connected Outlook mailbox for emails received within the last 24
+hours whose subject matches one of the configured *hold subjects*. Mailboxes
+that contain such an email are listed under the "Hold" category together with
+the date the check was made.
 
 A full scan of all mailboxes runs automatically once every 24 hours (see
 ``start_scheduler``) and can also be triggered manually from the Info page.
@@ -24,12 +25,11 @@ from email_bot.config import SQLITE_DB_PATH, logger
 DB_PATH = SQLITE_DB_PATH
 
 CHECK_INTERVAL_HOURS = float(os.environ.get("HOLD_CHECK_INTERVAL_HOURS", "24"))
+LOOKBACK_HOURS = float(os.environ.get("HOLD_LOOKBACK_HOURS", "24"))
 MAX_WORKERS = int(os.environ.get("HOLD_CHECK_WORKERS", "20"))
 PAGE_SIZE = 250
-MAX_PAGES = int(os.environ.get("HOLD_CHECK_MAX_PAGES", "20"))  # up to 5000 newest mails / mailbox
-INCREMENTAL_OVERLAP_HOURS = 24
-RULES_VERSION = "2"  # bump when hold/country detection changes
-DEFAULT_LOOKBACK_DAYS = 30
+MAX_PAGES = int(os.environ.get("HOLD_CHECK_MAX_PAGES", "10"))
+RULES_VERSION = "3"  # bump when hold/country/window rules change
 STALE_RUN_HOURS = 3
 MAX_SEEN_PER_MAILBOX = 25
 
@@ -89,6 +89,44 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _fmt(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc(value):
+    """Parse an ISO-8601 timestamp into a timezone-aware UTC datetime, or None."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    # Python 3.10/3.11+ handles up to 6 fractional digits; Graph may emit 7.
+    if "." in raw:
+        head, tail = raw.split(".", 1)
+        tz_sep = max(tail.find("+"), tail.find("-"))
+        if tz_sep != -1:
+            frac, tz_part = tail[:tz_sep], tail[tz_sep:]
+        else:
+            frac, tz_part = tail, ""
+        raw = f"{head}.{frac[:6]}{tz_part}"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_within(received_at, cutoff_dt):
+    parsed = _parse_utc(received_at)
+    return parsed is not None and parsed >= cutoff_dt
+
+
+def _cutoff_dt():
+    return datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
+
+
 def _connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -109,11 +147,14 @@ def init_schema():
                     conn.execute(f"ALTER TABLE hold_accounts ADD COLUMN {column} {ddl}")
             row = conn.execute("SELECT value FROM hold_settings WHERE key = 'rules_version'").fetchone()
             if not row or row[0] != RULES_VERSION:
-                # Detection rules changed: the next check re-reads everything.
-                conn.execute(
-                    "INSERT INTO hold_settings(key, value) VALUES ('needs_full', '1') "
-                    "ON CONFLICT(key) DO UPDATE SET value = '1'"
-                )
+                # Purge holds from earlier multi-day scans that are older than 24h.
+                cutoff = _cutoff_dt()
+                rows = conn.execute("SELECT id, received_at FROM hold_accounts").fetchall()
+                old_ids = [(r["id"],) for r in rows if not _is_within(r["received_at"], cutoff)]
+                if old_ids:
+                    conn.executemany("DELETE FROM hold_accounts WHERE id = ?", old_ids)
+                conn.execute("DELETE FROM hold_seen_subjects WHERE dismissed = 0")
+                conn.execute("DELETE FROM hold_settings WHERE key IN ('lookback_days', 'needs_full')")
                 conn.execute(
                     "INSERT INTO hold_settings(key, value) VALUES ('rules_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -175,8 +216,6 @@ def set_subjects(subjects):
         if subject and key not in seen:
             seen.add(key)
             cleaned.append(subject)
-    if cleaned != get_subjects():
-        _set_setting("needs_full", "1")  # new subjects must be applied to already-seen mail
     _set_setting("subjects", json.dumps(cleaned))
     return cleaned
 
@@ -185,18 +224,8 @@ def add_subject(subject):
     return set_subjects(get_subjects() + [subject])
 
 
-def get_lookback_days():
-    try:
-        return max(1, min(int(_get_setting("lookback_days", DEFAULT_LOOKBACK_DAYS)), 365))
-    except (TypeError, ValueError):
-        return DEFAULT_LOOKBACK_DAYS
-
-
-def set_lookback_days(days):
-    days = max(1, min(int(days), 365))
-    if days != get_lookback_days():
-        _set_setting("needs_full", "1")
-    _set_setting("lookback_days", str(days))
+def get_lookback_hours():
+    return int(LOOKBACK_HOURS)
 
 
 # --------------------------------------------------------------------------
@@ -292,13 +321,14 @@ def _message_details(token, message_id, mailbox_email):
     return sorted(candidates), body, text
 
 
-def _scan_mailbox(mailbox, needles, since_iso):
-    """Scan one mailbox.
+def _scan_mailbox(mailbox, needles, cutoff_dt):
+    """Scan one mailbox for hold emails received within the 24-hour window.
 
     Returns ``(matches, seen)``: ``matches`` are hold emails; ``seen`` maps
     normalized subject -> subject for Netflix-sent mails that were *not* hold
     emails (so the admin can review / add new-language subjects).
     """
+    since_iso = _fmt(cutoff_dt)
     token = mailbox_manager.get_valid_access_token(mailbox)
     matches = []
     seen = {}
@@ -309,10 +339,15 @@ def _scan_mailbox(mailbox, needles, since_iso):
         "$filter": f"receivedDateTime ge {since_iso}",
         "$orderby": "receivedDateTime desc",
     }
+    reached_older = False
     for _page in range(MAX_PAGES):
         data = _graph_get(token, url, params=params)
         batch = data.get("value") or []
         for message in batch:
+            received_at = message.get("receivedDateTime")
+            if not _is_within(received_at, cutoff_dt):
+                reached_older = True
+                continue
             subject = message.get("subject") or ""
             sender = ((message.get("from") or {}).get("emailAddress") or {}).get("address", "")
             kind = hold_rules.classify(subject, sender, needles)
@@ -320,11 +355,13 @@ def _scan_mailbox(mailbox, needles, since_iso):
                 matches.append({
                     "id": message.get("id"),
                     "subject": subject,
-                    "received_at": message.get("receivedDateTime"),
+                    "received_at": received_at,
                     "match_type": kind,
                 })
             elif hold_rules.is_netflix_sender(sender) and len(seen) < MAX_SEEN_PER_MAILBOX:
                 seen.setdefault(hold_rules.normalize(subject), subject)
+        if reached_older:
+            break
         url = data.get("@odata.nextLink")
         params = None  # nextLink already carries the query
         if not url:
@@ -339,6 +376,22 @@ def _scan_mailbox(mailbox, needles, since_iso):
 # --------------------------------------------------------------------------
 # Run orchestration
 # --------------------------------------------------------------------------
+
+def _expire_old_holds(cutoff_dt=None):
+    """Move any active hold whose email is older than the 24-hour window to cleared."""
+    cutoff = cutoff_dt or _cutoff_dt()
+    now = _now()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, received_at FROM hold_accounts WHERE status = 'hold'"
+        ).fetchall()
+        expired_ids = [(now, r["id"]) for r in rows if not _is_within(r["received_at"], cutoff)]
+        if expired_ids:
+            conn.executemany(
+                "UPDATE hold_accounts SET status = 'cleared', cleared_at = ? WHERE id = ?",
+                expired_ids,
+            )
+
 
 def _claim_run(trigger_type):
     """Atomically register a new run. Returns run id, or None if one is active."""
@@ -372,13 +425,8 @@ def _claim_run(trigger_type):
 
 
 def run_check(trigger_type="auto", full=False, run_id=None):
-    """Scan all enabled mailboxes. Returns a run summary or None.
-
-    ``full=False`` (quick) only looks at mail that arrived since each
-    mailbox's previous successful check. A mailbox that has never been
-    checked, or any run after the subjects/lookback changed, is scanned in
-    full automatically. ``full=True`` forces a complete re-scan.
-    """
+    """Scan all enabled mailboxes for hold emails in the last 24 hours."""
+    del full  # every scan covers the complete 24-hour window
     needles = _needles()
     if not needles:
         return None
@@ -388,7 +436,7 @@ def run_check(trigger_type="auto", full=False, run_id=None):
         if run_id is None:
             return None
         try:
-            return _execute_run(run_id, needles, full)
+            return _execute_run(run_id, needles)
         except Exception:  # pragma: no cover - safety net
             logger.exception("Hold check run %s crashed", run_id)
             with _connect() as conn:
@@ -399,58 +447,26 @@ def run_check(trigger_type="auto", full=False, run_id=None):
             return None
 
 
-def _fmt(dt):
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _since_for(mailbox_id, previous, lookback_cutoff_dt, force_full):
-    """Start of the time window (ISO string) to scan for one mailbox, and whether it is a full scan."""
-    prev = previous.get(mailbox_id)
-    if force_full or not prev or prev["result"] not in ("ok", "hold") or not prev["last_checked_at"]:
-        return _fmt(lookback_cutoff_dt), True
-    try:
-        last = datetime.fromisoformat(prev["last_checked_at"])
-    except ValueError:
-        return _fmt(lookback_cutoff_dt), True
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=timezone.utc)
-    since = max(last - timedelta(hours=INCREMENTAL_OVERLAP_HOURS), lookback_cutoff_dt)
-    return _fmt(since), False
-
-
-def _execute_run(run_id, needles, full=False):
-    started = _now()
-    lookback_cutoff_dt = datetime.now(timezone.utc) - timedelta(days=get_lookback_days())
-    lookback_cutoff = _fmt(lookback_cutoff_dt)
-    force_full = bool(full) or _get_setting("needs_full", "0") == "1"
+def _execute_run(run_id, needles):
+    cutoff_dt = _cutoff_dt()
     mailboxes = [m for m in mailbox_manager.list_mailboxes() if m.get("enabled")]
     with _connect() as conn:
         conn.execute("UPDATE hold_runs SET total = ? WHERE id = ?", (len(mailboxes), run_id))
-        previous = {
-            row["mailbox_id"]: dict(row)
-            for row in conn.execute("SELECT mailbox_id, last_checked_at, result FROM hold_mailbox_checks")
-        }
-        if force_full:
-            conn.execute("UPDATE hold_seen_subjects SET mailbox_count = 0")
-            conn.execute(
-                "DELETE FROM hold_seen_subjects WHERE last_seen_at < ? AND dismissed = 0",
-                ((datetime.now(timezone.utc) - timedelta(days=60)).isoformat(timespec="seconds"),),
-            )
-    plan = {mb["id"]: _since_for(mb["id"], previous, lookback_cutoff_dt, force_full) for mb in mailboxes}
-    full_count = sum(1 for _since, is_full in plan.values() if is_full)
+        conn.execute("UPDATE hold_seen_subjects SET mailbox_count = 0")
+        conn.execute(
+            "DELETE FROM hold_seen_subjects WHERE last_seen_at < ? AND dismissed = 0",
+            ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds"),),
+        )
     logger.info(
-        "Hold check run %s started: %d mailboxes (%d full scans, %d quick), workers=%d",
-        run_id, len(mailboxes), full_count, len(mailboxes) - full_count, MAX_WORKERS,
+        "Hold check run %s started: %d mailboxes (window=%gh), workers=%d",
+        run_id, len(mailboxes), LOOKBACK_HOURS, MAX_WORKERS,
     )
 
     checked = errors = 0
     with ThreadPoolExecutor(max_workers=max(1, MAX_WORKERS)) as pool:
-        futures = {
-            pool.submit(_scan_mailbox, mb, needles, plan[mb["id"]][0]): mb for mb in mailboxes
-        }
+        futures = {pool.submit(_scan_mailbox, mb, needles, cutoff_dt): mb for mb in mailboxes}
         for future in as_completed(futures):
             mailbox = futures[future]
-            is_full_scan = plan[mailbox["id"]][1]
             now = _now()
             try:
                 matches, seen = future.result()
@@ -489,53 +505,38 @@ def _execute_run(run_id, needles, full=False):
                          match.get("country_code"), match.get("country_source")),
                     )
                 for norm, subject in seen.items():
-                    if is_full_scan:
-                        conn.execute(
-                            "INSERT INTO hold_seen_subjects(subject_norm, subject, mailbox_count, last_seen_at) "
-                            "VALUES (?, ?, 1, ?) ON CONFLICT(subject_norm) DO UPDATE SET "
-                            "mailbox_count = mailbox_count + 1, last_seen_at = excluded.last_seen_at",
-                            (norm, subject, now),
-                        )
-                    else:  # quick scan: only make sure it is listed, never inflate the count
-                        conn.execute(
-                            "INSERT INTO hold_seen_subjects(subject_norm, subject, mailbox_count, last_seen_at) "
-                            "VALUES (?, ?, 1, ?) ON CONFLICT(subject_norm) DO UPDATE SET "
-                            "mailbox_count = MAX(mailbox_count, 1), last_seen_at = excluded.last_seen_at",
-                            (norm, subject, now),
-                        )
-                if is_full_scan:
-                    # A full scan saw the whole window: entries no longer found are cleared.
                     conn.execute(
-                        "UPDATE hold_accounts SET status = 'cleared', cleared_at = ?, last_checked_at = ? "
-                        "WHERE mailbox_id = ? AND status = 'hold' AND last_checked_at < ?",
-                        (now, now, mailbox["id"], started),
+                        "INSERT INTO hold_seen_subjects(subject_norm, subject, mailbox_count, last_seen_at) "
+                        "VALUES (?, ?, 1, ?) ON CONFLICT(subject_norm) DO UPDATE SET "
+                        "mailbox_count = mailbox_count + 1, last_seen_at = excluded.last_seen_at",
+                        (norm, subject, now),
+                    )
+                # Holds not seen in the current 24-hour window are cleared.
+                if matches:
+                    placeholders = ",".join("?" for _ in matches)
+                    conn.execute(
+                        f"UPDATE hold_accounts SET status = 'cleared', cleared_at = ?, last_checked_at = ? "
+                        f"WHERE mailbox_id = ? AND status = 'hold' AND message_id NOT IN ({placeholders})",
+                        (now, now, mailbox["id"], *[m["id"] for m in matches]),
                     )
                 else:
-                    # A quick scan only sees new mail: entries that aged out of the window are cleared.
                     conn.execute(
                         "UPDATE hold_accounts SET status = 'cleared', cleared_at = ?, last_checked_at = ? "
-                        "WHERE mailbox_id = ? AND status = 'hold' AND received_at < ?",
-                        (now, now, mailbox["id"], lookback_cutoff),
+                        "WHERE mailbox_id = ? AND status = 'hold'",
+                        (now, now, mailbox["id"]),
                     )
-                    conn.execute(
-                        "UPDATE hold_accounts SET last_checked_at = ? WHERE mailbox_id = ? AND status = 'hold'",
-                        (now, mailbox["id"]),
-                    )
-                still_hold = conn.execute(
-                    "SELECT 1 FROM hold_accounts WHERE mailbox_id = ? AND status = 'hold' LIMIT 1",
-                    (mailbox["id"],),
-                ).fetchone()
                 conn.execute(
                     "INSERT INTO hold_mailbox_checks(mailbox_id, mailbox_email, last_checked_at, result, error) "
                     "VALUES (?, ?, ?, ?, NULL) ON CONFLICT(mailbox_id) DO UPDATE SET "
                     "mailbox_email = excluded.mailbox_email, last_checked_at = excluded.last_checked_at, "
                     "result = excluded.result, error = NULL",
-                    (mailbox["id"], mailbox["email"], now, "hold" if still_hold else "ok"),
+                    (mailbox["id"], mailbox["email"], now, "hold" if matches else "ok"),
                 )
                 conn.execute(
                     "UPDATE hold_runs SET checked = ?, errors = ? WHERE id = ?", (checked, errors, run_id)
                 )
 
+    _expire_old_holds(cutoff_dt)
     with _connect() as conn:
         holds = conn.execute(
             "SELECT COUNT(DISTINCT mailbox_id) FROM hold_accounts WHERE status = 'hold'"
@@ -545,8 +546,6 @@ def _execute_run(run_id, needles, full=False):
             "WHERE id = ?",
             (_now(), checked, errors, holds, run_id),
         )
-    if force_full and errors == 0:
-        _set_setting("needs_full", "0")
     logger.info("Hold check run %s finished: %d checked, %d mailboxes on hold, %d errors", run_id, checked, holds, errors)
     return {"run_id": run_id, "checked": checked, "holds": holds, "errors": errors}
 
@@ -574,6 +573,7 @@ def run_check_async(trigger_type="manual", full=False):
 # --------------------------------------------------------------------------
 
 def get_status():
+    _expire_old_holds()
     with _connect() as conn:
         last_done = conn.execute(
             "SELECT * FROM hold_runs WHERE status = 'done' ORDER BY id DESC LIMIT 1"
@@ -610,6 +610,7 @@ def get_status():
 
 
 def list_hold_accounts():
+    _expire_old_holds()
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM hold_accounts WHERE status = 'hold' ORDER BY received_at DESC"
@@ -700,4 +701,4 @@ def start_scheduler():
             return
         _scheduler_started = True
     threading.Thread(target=_scheduler_loop, daemon=True, name="hold-scheduler").start()
-    logger.info("Hold monitor scheduler started (every %.0f h).", CHECK_INTERVAL_HOURS)
+    logger.info("Hold monitor scheduler started (every %.0f h, window %.0f h).", CHECK_INTERVAL_HOURS, LOOKBACK_HOURS)
