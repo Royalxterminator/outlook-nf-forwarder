@@ -28,6 +28,7 @@ MAX_WORKERS = int(os.environ.get("HOLD_CHECK_WORKERS", "20"))
 PAGE_SIZE = 250
 MAX_PAGES = int(os.environ.get("HOLD_CHECK_MAX_PAGES", "20"))  # up to 5000 newest mails / mailbox
 INCREMENTAL_OVERLAP_HOURS = 24
+RULES_VERSION = "2"  # bump when hold/country detection changes
 DEFAULT_LOOKBACK_DAYS = 30
 STALE_RUN_HOURS = 3
 MAX_SEEN_PER_MAILBOX = 25
@@ -106,6 +107,18 @@ def init_schema():
             ):
                 if column not in existing:
                     conn.execute(f"ALTER TABLE hold_accounts ADD COLUMN {column} {ddl}")
+            row = conn.execute("SELECT value FROM hold_settings WHERE key = 'rules_version'").fetchone()
+            if not row or row[0] != RULES_VERSION:
+                # Detection rules changed: the next check re-reads everything.
+                conn.execute(
+                    "INSERT INTO hold_settings(key, value) VALUES ('needs_full', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
+                conn.execute(
+                    "INSERT INTO hold_settings(key, value) VALUES ('rules_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (RULES_VERSION,),
+                )
         return True
     except sqlite3.Error as exc:
         logger.error("Could not initialize hold monitor schema: %s", exc)
@@ -243,10 +256,11 @@ def _graph_get(token, path_or_url, params=None):
 
 
 def _message_details(token, message_id, mailbox_email):
-    """Return (recipients, body) of a message.
+    """Return (recipients, body, text) of a message.
 
     ``recipients`` is the original recipient(s) = the Netflix account email.
-    ``body`` is the raw message body (used to detect the account's country).
+    ``body`` is the raw body and ``text`` its plain-text form, both used to
+    read the account country from the Netflix footer.
     """
     try:
         data = _graph_get(
@@ -255,7 +269,7 @@ def _message_details(token, message_id, mailbox_email):
             params={"$select": "id,toRecipients,internetMessageHeaders,body"},
         )
     except microsoft_auth.MicrosoftGraphError:
-        return [], ""
+        return [], "", ""
     candidates = microsoft_graph.header_recipients(data.get("internetMessageHeaders") or [])
     candidates.discard(mailbox_email)
     if not candidates:
@@ -263,8 +277,19 @@ def _message_details(token, message_id, mailbox_email):
             addr = (entry.get("emailAddress") or {}).get("address", "").strip().lower()
             if addr:
                 candidates.add(addr)
-    body = (data.get("body") or {}).get("content") or ""
-    return sorted(candidates), body
+    body_obj = data.get("body") or {}
+    body = body_obj.get("content") or ""
+    # Same HTML -> text conversion the Login Code lookup uses.
+    text = microsoft_graph._html_to_text(body) if body_obj.get("contentType") == "html" else body
+    if not hold_rules.account_region_from_footer(text, body):
+        # Forwarded-as-attachment mail: read nested messages like the Login Code lookup does.
+        try:
+            payload = microsoft_graph.fetch_message_payload(token, message_id)
+            text = payload.get("text") or text
+            body = body + "\n" + (payload.get("html") or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Nested message read failed for %s: %s", message_id, exc)
+    return sorted(candidates), body, text
 
 
 def _scan_mailbox(mailbox, needles, since_iso):
@@ -305,9 +330,9 @@ def _scan_mailbox(mailbox, needles, since_iso):
         if not url:
             break
     for match in matches:
-        recipients, body = _message_details(token, match["id"], mailbox["email"])
+        recipients, body, text = _message_details(token, match["id"], mailbox["email"])
         match["netflix_email"] = ", ".join(recipients) if recipients else mailbox["email"]
-        match["country_code"], match["country_source"] = hold_rules.detect_country(match["subject"], body)
+        match["country_code"], match["country_source"] = hold_rules.detect_country(match["subject"], body, text)
     return matches, seen
 
 

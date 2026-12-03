@@ -55,7 +55,7 @@
       {% for h in holds %}
         <tr>
           <td><code>{{ h.netflix_email }}</code></td>
-          <td>{% if h.country_code %}<span title="{{ 'Read from Netflix links in the email' if h.country_source == 'link' else 'Estimated from the email language' }}">{{ h.country_code|flag }} <strong>{{ h.country_code }}</strong>{% if h.country_source != 'link' %} <small class="muted">(est.)</small>{% endif %}</span>{% else %}<span class="muted">Unknown</span>{% endif %}</td>
+          <td>{% if h.country_code %}<span title="{{ h.country_code|country_name }} · {{ 'Read from the Netflix account footer (same as Login Code)' if h.country_source == 'src' else 'Estimated - no Netflix footer code found in the email' }}">{{ h.country_code|flag }} <strong>{{ h.country_code }}</strong>{% if h.country_source != 'src' %} <small class="muted">(est.)</small>{% endif %}</span>{% else %}<span class="muted">Unknown</span>{% endif %}</td>
           <td>{{ h.mailbox_email }}</td>
           <td>{{ h.subject }}{% if h.match_type == 'auto' %} <span class="badge warn">auto-detected</span>{% endif %}</td>
           <td>{{ h.received_at|ist_dt }}</td>

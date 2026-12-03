@@ -131,13 +131,39 @@ _LOCALE_URL = re.compile(
 _NOT_COUNTRY_PATHS = {"TV"}  # netflix.com/tv is the TV-sign-in page, not a country
 
 
-def detect_country(subject, body):
-    """Best-effort ISO country code of the Netflix account.
+def account_region_from_footer(*texts):
+    """Country code from the Netflix footer, exactly like the Login Code feature.
 
-    Returns ``(code, source)`` where source is ``'link'`` (read from the
-    country in Netflix links inside the email), ``'language'`` (inferred from
-    the email language) or ``(None, None)`` when unknown.
+    Netflix puts e.g. ``SRC: 61C271AA_863f4b2c_en-GB_IN_EVO`` at the bottom of
+    its emails; ``IN`` is the account country.
     """
+    from email_bot.extractors import extract_account_region
+
+    for text in texts:
+        if not text:
+            continue
+        code = extract_account_region(text)
+        if code:
+            return code
+    return None
+
+
+def detect_country(subject, body, text=None):
+    """Country code of the Netflix account, or ``(None, None)`` if unknown.
+
+    Returns ``(code, source)``:
+
+    - ``'src'``: read from the Netflix footer (same logic the Login Code
+      lookup uses) - reliable.
+    - ``'link'``: fallback, taken from ``netflix.com/<country>-<language>/``
+      links in the email - shown as an estimate.
+
+    ``text`` is the plain-text version of the email, ``body`` the raw body.
+    """
+    code = account_region_from_footer(text, body)
+    if code:
+        return code, "src"
+
     counts = Counter()
     for match in _LOCALE_URL.finditer(body or ""):
         code = match.group(1).upper()
@@ -145,16 +171,6 @@ def detect_country(subject, body):
             counts[code] += 1
     if counts:
         return counts.most_common(1)[0][0], "link"
-
-    text = f"{subject or ''} {body or ''}"
-    if re.search(r"[\u0E00-\u0E7F]", text):
-        return "TH", "language"
-    if re.search(r"[\u3040-\u30FF]", text):
-        return "JP", "language"
-    if re.search(r"[\uAC00-\uD7AF]", text):
-        return "KR", "language"
-    if re.search(r"\b(akun|pembayaran|ditangguhkan|diperbarui|pembayaranmu)\b", text, re.IGNORECASE):
-        return "ID", "language"
     return None, None
 
 

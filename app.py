@@ -2125,6 +2125,12 @@ def flag_filter(code):
     return hold_rules.flag_emoji(code)
 
 
+@app.template_filter('country_name')
+def country_name_filter(code):
+    entry = extractors.FLAG_EMOJIS.get((code or '').upper())
+    return entry[2] if entry else (code or '')
+
+
 @app.route('/info')
 @admin_required
 def hold_info():
