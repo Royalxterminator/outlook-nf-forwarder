@@ -2143,15 +2143,16 @@ def hold_info():
         subjects=hold_monitor.get_subjects(),
         builtin_subjects=hold_monitor.get_builtin_subjects(),
         seen_subjects=hold_monitor.list_seen_subjects(),
-        lookback_hours=hold_monitor.get_lookback_hours(),
+        lookback_days=hold_monitor.get_lookback_days(),
     )
 
 
 @app.route('/info/check-now', methods=['POST'])
 @admin_required
 def hold_check_now():
+    days = hold_monitor.get_lookback_days()
     if hold_monitor.run_check_async('manual'):
-        flash('Check started (scanning last 24 hours).', 'success')
+        flash(f'Check started (scanning last {days} days).', 'success')
     else:
         flash('A check is already running.', 'danger')
     return redirect(url_for('hold_info'))
@@ -2174,7 +2175,14 @@ def hold_progress():
 @admin_required
 def hold_settings_save():
     subjects = hold_monitor.set_subjects(request.form.get('subjects', '').splitlines())
-    flash(f'Saved. {len(subjects)} extra hold subject(s) in addition to the built-in ones.', 'success')
+    raw_days = request.form.get('lookback_days')
+    if raw_days:
+        try:
+            hold_monitor.set_lookback_days(int(raw_days))
+        except ValueError:
+            pass
+    days = hold_monitor.get_lookback_days()
+    flash(f'Saved ({days}-day window, {len(subjects)} extra hold subject(s)).', 'success')
     return redirect(url_for('hold_info'))
 
 

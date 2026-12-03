@@ -25,11 +25,11 @@ from email_bot.config import SQLITE_DB_PATH, logger
 DB_PATH = SQLITE_DB_PATH
 
 CHECK_INTERVAL_HOURS = float(os.environ.get("HOLD_CHECK_INTERVAL_HOURS", "24"))
-LOOKBACK_HOURS = float(os.environ.get("HOLD_LOOKBACK_HOURS", "24"))
+DEFAULT_LOOKBACK_DAYS = int(os.environ.get("HOLD_LOOKBACK_DAYS", "10"))
 MAX_WORKERS = int(os.environ.get("HOLD_CHECK_WORKERS", "20"))
 PAGE_SIZE = 250
-MAX_PAGES = int(os.environ.get("HOLD_CHECK_MAX_PAGES", "10"))
-RULES_VERSION = "3"  # bump when hold/country/window rules change
+MAX_PAGES = int(os.environ.get("HOLD_CHECK_MAX_PAGES", "15"))
+RULES_VERSION = "4"  # bump when hold/country/window rules change
 STALE_RUN_HOURS = 3
 MAX_SEEN_PER_MAILBOX = 25
 
@@ -124,7 +124,7 @@ def _is_within(received_at, cutoff_dt):
 
 
 def _cutoff_dt():
-    return datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
+    return datetime.now(timezone.utc) - timedelta(days=get_lookback_days())
 
 
 def _connect():
@@ -147,14 +147,22 @@ def init_schema():
                     conn.execute(f"ALTER TABLE hold_accounts ADD COLUMN {column} {ddl}")
             row = conn.execute("SELECT value FROM hold_settings WHERE key = 'rules_version'").fetchone()
             if not row or row[0] != RULES_VERSION:
-                # Purge holds from earlier multi-day scans that are older than 24h.
-                cutoff = _cutoff_dt()
+                conn.execute(
+                    "INSERT INTO hold_settings(key, value) VALUES ('lookback_days', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(DEFAULT_LOOKBACK_DAYS),),
+                )
+                conn.execute(
+                    "INSERT INTO hold_settings(key, value) VALUES ('needs_rescan', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
+                cutoff = datetime.now(timezone.utc) - timedelta(days=DEFAULT_LOOKBACK_DAYS)
                 rows = conn.execute("SELECT id, received_at FROM hold_accounts").fetchall()
                 old_ids = [(r["id"],) for r in rows if not _is_within(r["received_at"], cutoff)]
                 if old_ids:
                     conn.executemany("DELETE FROM hold_accounts WHERE id = ?", old_ids)
                 conn.execute("DELETE FROM hold_seen_subjects WHERE dismissed = 0")
-                conn.execute("DELETE FROM hold_settings WHERE key IN ('lookback_days', 'needs_full')")
+                conn.execute("DELETE FROM hold_settings WHERE key = 'needs_full'")
                 conn.execute(
                     "INSERT INTO hold_settings(key, value) VALUES ('rules_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -216,6 +224,8 @@ def set_subjects(subjects):
         if subject and key not in seen:
             seen.add(key)
             cleaned.append(subject)
+    if cleaned != get_subjects():
+        _set_setting("needs_rescan", "1")
     _set_setting("subjects", json.dumps(cleaned))
     return cleaned
 
@@ -224,8 +234,19 @@ def add_subject(subject):
     return set_subjects(get_subjects() + [subject])
 
 
-def get_lookback_hours():
-    return int(LOOKBACK_HOURS)
+def get_lookback_days():
+    try:
+        return max(1, min(int(_get_setting("lookback_days", DEFAULT_LOOKBACK_DAYS)), 365))
+    except (TypeError, ValueError):
+        return DEFAULT_LOOKBACK_DAYS
+
+
+def set_lookback_days(days):
+    days = max(1, min(int(days), 365))
+    if days != get_lookback_days():
+        _set_setting("needs_rescan", "1")
+    _set_setting("lookback_days", str(days))
+    _expire_old_holds()
 
 
 # --------------------------------------------------------------------------
@@ -448,18 +469,19 @@ def run_check(trigger_type="auto", full=False, run_id=None):
 
 
 def _execute_run(run_id, needles):
-    cutoff_dt = _cutoff_dt()
+    lookback_days = get_lookback_days()
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=lookback_days)
     mailboxes = [m for m in mailbox_manager.list_mailboxes() if m.get("enabled")]
     with _connect() as conn:
         conn.execute("UPDATE hold_runs SET total = ? WHERE id = ?", (len(mailboxes), run_id))
         conn.execute("UPDATE hold_seen_subjects SET mailbox_count = 0")
         conn.execute(
             "DELETE FROM hold_seen_subjects WHERE last_seen_at < ? AND dismissed = 0",
-            ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds"),),
+            ((datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds"),),
         )
     logger.info(
-        "Hold check run %s started: %d mailboxes (window=%gh), workers=%d",
-        run_id, len(mailboxes), LOOKBACK_HOURS, MAX_WORKERS,
+        "Hold check run %s started: %d mailboxes (window=%dd), workers=%d",
+        run_id, len(mailboxes), lookback_days, MAX_WORKERS,
     )
 
     checked = errors = 0
@@ -545,6 +567,10 @@ def _execute_run(run_id, needles):
             "UPDATE hold_runs SET status = 'done', finished_at = ?, checked = ?, errors = ?, holds_found = ? "
             "WHERE id = ?",
             (_now(), checked, errors, holds, run_id),
+        )
+        conn.execute(
+            "INSERT INTO hold_settings(key, value) VALUES ('needs_rescan', '0') "
+            "ON CONFLICT(key) DO UPDATE SET value = '0'"
         )
     logger.info("Hold check run %s finished: %d checked, %d mailboxes on hold, %d errors", run_id, checked, holds, errors)
     return {"run_id": run_id, "checked": checked, "holds": holds, "errors": errors}
@@ -669,6 +695,8 @@ def _due():
     status = get_status()
     if status["running"]:
         return False
+    if _get_setting("needs_rescan", "0") == "1":
+        return True
     last = status["last_run"]
     if not last:
         return True
@@ -701,4 +729,4 @@ def start_scheduler():
             return
         _scheduler_started = True
     threading.Thread(target=_scheduler_loop, daemon=True, name="hold-scheduler").start()
-    logger.info("Hold monitor scheduler started (every %.0f h, window %.0f h).", CHECK_INTERVAL_HOURS, LOOKBACK_HOURS)
+    logger.info("Hold monitor scheduler started (every %.0f h, window %d d).", CHECK_INTERVAL_HOURS, get_lookback_days())

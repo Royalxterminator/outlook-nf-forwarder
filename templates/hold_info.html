@@ -5,11 +5,11 @@
   <div>
     <p class="eyebrow">Netflix payment status</p>
     <h1>Info · Hold accounts</h1>
-    <p class="page-subtitle">Every connected Outlook mailbox is checked automatically once every 24 hours. Only hold emails received within the <strong>last {{ lookback_hours }} hours</strong> are counted.</p>
+    <p class="page-subtitle">Every connected Outlook mailbox is checked automatically once every 24 hours. Only hold emails received within the <strong>last {{ lookback_days }} days</strong> are counted.</p>
   </div>
   <form method="post" action="{{ url_for('hold_check_now') }}" class="toolbar" style="margin:0">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-    <button class="btn btn-primary btn-glow" {% if status.running %}disabled{% endif %} title="Checks all mailboxes for hold emails from the last {{ lookback_hours }} hours">
+    <button class="btn btn-primary btn-glow" {% if status.running %}disabled{% endif %} title="Checks all mailboxes for hold emails from the last {{ lookback_days }} days">
       {% if status.running %}Checking…{% else %}▶ Check now{% endif %}
     </button>
   </form>
@@ -39,14 +39,14 @@
 {% endif %}
 
 <section class="stat-grid">
-  <div class="stat-card danger"><small>Accounts on hold (24h)</small><strong>{{ holds|length }}</strong><span class="metric-note">{{ status.hold_count }} mailbox(es)</span></div>
+  <div class="stat-card danger"><small>Accounts on hold ({{ lookback_days }}d)</small><strong>{{ holds|length }}</strong><span class="metric-note">{{ status.hold_count }} mailbox(es)</span></div>
   <div class="stat-card"><small>Outlook mailboxes</small><strong>{{ status.mailbox_count }}</strong><span class="metric-note">Connected &amp; enabled</span></div>
   <div class="stat-card warn"><small>Could not be checked</small><strong>{{ status.errored_count }}</strong><span class="metric-note">Need reconnect</span></div>
   <div class="stat-card good"><small>Last full check</small><strong style="font-size:18px">{{ status.last_run.finished_at|ist_dt if status.last_run else 'Never' }}</strong><span class="metric-note">Next: {{ status.next_run|ist_dt if status.next_run else 'after first check' }}</span></div>
 </section>
 
 <section class="panel">
-  <div class="panel-head"><h2>🔴 Hold (last {{ lookback_hours }} hours)</h2><span class="muted">{{ holds|length }} account(s)</span></div>
+  <div class="panel-head"><h2>🔴 Hold (last {{ lookback_days }} days)</h2><span class="muted">{{ holds|length }} account(s)</span></div>
   <div class="table-wrap">
     <table>
       <thead><tr><th>Netflix account</th><th>Country</th><th>Outlook mailbox</th><th>Hold email subject</th><th>Hold email date</th><th>Date checked</th></tr></thead>
@@ -61,7 +61,7 @@
           <td>{{ h.last_checked_at|ist_dt }}</td>
         </tr>
       {% else %}
-        <tr><td colspan="6" class="muted">{% if status.last_run %}No accounts received a hold email in the last {{ lookback_hours }} hours 🎉{% else %}No check has completed yet. Press “Check now”.{% endif %}</td></tr>
+        <tr><td colspan="6" class="muted">{% if status.last_run %}No accounts received a hold email in the last {{ lookback_days }} days 🎉{% else %}No check has completed yet. Press “Check now”.{% endif %}</td></tr>
       {% endfor %}
       </tbody>
     </table>
@@ -70,7 +70,7 @@
 
 {% if seen_subjects %}
 <section class="panel">
-  <div class="panel-head"><h2>Other Netflix emails seen (last {{ lookback_hours }}h)</h2><span class="muted">Not counted as hold · add any that are hold emails in a new language</span></div>
+  <div class="panel-head"><h2>Other Netflix emails seen (last {{ lookback_days }}d)</h2><span class="muted">Not counted as hold · add any that are hold emails in a new language</span></div>
   <div class="table-wrap">
     <table>
       <thead><tr><th>Subject</th><th>Mailboxes</th><th></th></tr></thead>
@@ -97,7 +97,7 @@
 
 {% if cleared %}
 <section class="panel">
-  <div class="panel-head"><h2>Recently cleared</h2><span class="muted">Older than {{ lookback_hours }}h or no longer in inbox</span></div>
+  <div class="panel-head"><h2>Recently cleared</h2><span class="muted">Older than {{ lookback_days }}d or no longer in inbox</span></div>
   <div class="table-wrap">
     <table>
       <thead><tr><th>Netflix account</th><th>Country</th><th>Outlook mailbox</th><th>Hold email date</th><th>Cleared on</th></tr></thead>
@@ -128,13 +128,13 @@
 {% endif %}
 
 <section class="panel">
-  <div class="panel-head"><h2>Hold subjects</h2><span class="muted">Window: last {{ lookback_hours }} hours only</span></div>
-  <p class="muted" style="margin-bottom:10px"><strong>Always checked</strong> ({{ builtin_subjects|length }}). Matching ignores case and dash style, and only applies to emails received in the last {{ lookback_hours }} hours.</p>
+  <div class="panel-head"><h2>Hold subjects</h2><span class="muted">Window: last {{ lookback_days }} days</span></div>
+  <p class="muted" style="margin-bottom:10px"><strong>Always checked</strong> ({{ builtin_subjects|length }}). Matching ignores case and dash style, and only applies to emails received in the last {{ lookback_days }} days.</p>
   <ol class="muted" style="margin:0 0 18px 20px;line-height:1.7">
     {% for s in builtin_subjects %}<li>{{ s }}</li>{% endfor %}
   </ol>
   <p class="muted" style="margin-bottom:10px">
-    <strong>Other languages:</strong> emails sent from a <code>netflix.com</code> address in the last {{ lookback_hours }} hours are also flagged as hold when the subject contains a known “on hold / payment failed / update payment” phrase in another language.
+    <strong>Other languages:</strong> emails sent from a <code>netflix.com</code> address in the last {{ lookback_days }} days are also flagged as hold when the subject contains a known “on hold / payment failed / update payment” phrase in another language.
     Anything else Netflix sends is listed under “Other Netflix emails seen” so you can add it with one click.
   </p>
   <form method="post" action="{{ url_for('hold_settings_save') }}">
@@ -142,6 +142,9 @@
     <p class="muted" style="margin-bottom:10px"><strong>Extra subjects</strong> (optional, one per line, matched if the subject <em>contains</em> the line):</p>
     <textarea name="subjects" rows="3" style="width:100%" placeholder="Add more hold subjects here">{{ subjects|join('\n') }}</textarea>
     <div class="toolbar" style="margin:12px 0 0">
+      <label class="muted">Only emails from the last
+        <input type="number" name="lookback_days" min="1" max="365" value="{{ lookback_days }}" style="width:80px"> days
+      </label>
       <button class="btn btn-small">Save</button>
     </div>
   </form>
