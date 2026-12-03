@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block title %}Info · Hold monitor · {{ app_name }}{% endblock %}
+{% block content %}
+<header class="page-head">
+  <div>
+    <p class="eyebrow">Netflix payment status</p>
+    <h1>Info · Hold accounts</h1>
+    <p class="page-subtitle">Every connected Outlook mailbox is checked automatically once every 24 hours. Mailboxes that received a Netflix “payment on hold” email are listed below with the date of the check.</p>
+  </div>
+  <form method="post" action="{{ url_for('hold_check_now') }}" class="toolbar" style="margin:0">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <button class="btn btn-primary btn-glow" name="mode" value="quick" {% if status.running %}disabled{% endif %} title="Checks only mail that arrived since each mailbox's last check — fast">
+      {% if status.running %}Checking…{% else %}▶ Check now{% endif %}
+    </button>
+    <button class="btn btn-small" name="mode" value="full" {% if status.running %}disabled{% endif %} title="Re-reads the whole lookback window of every mailbox — slower">Full re-scan</button>
+  </form>
+</header>
+
+{% if status.running %}
+<div class="panel" id="hold-running">
+  <div class="panel-head"><h2>Checking mailboxes…</h2><span class="muted" id="hold-progress-text">{{ status.running.checked + status.running.errors }} / {{ status.running.total }}</span></div>
+  <div style="height:10px;border-radius:999px;background:rgba(255,255,255,.1);overflow:hidden">
+    <div id="hold-progress-bar" style="height:100%;width:{{ (100 * (status.running.checked + status.running.errors) / status.running.total)|round|int if status.running.total else 0 }}%;background:linear-gradient(90deg,#e50914,#ff3342);transition:width .4s"></div>
+  </div>
+</div>
+<script>
+(function poll() {
+  fetch("{{ url_for('hold_progress') }}", {credentials: 'same-origin'})
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d.running) { location.reload(); return; }
+      var done = d.checked + d.errors;
+      document.getElementById('hold-progress-text').textContent = done + ' / ' + d.total + (d.errors ? ' (' + d.errors + ' errors)' : '');
+      document.getElementById('hold-progress-bar').style.width = (d.total ? Math.round(100 * done / d.total) : 0) + '%';
+      setTimeout(poll, 2000);
+    })
+    .catch(function () { setTimeout(poll, 4000); });
+})();
+</script>
+{% endif %}
+
+<section class="stat-grid">
+  <div class="stat-card danger"><small>Accounts on hold</small><strong>{{ holds|length }}</strong><span class="metric-note">{{ status.hold_count }} mailbox(es)</span></div>
+  <div class="stat-card"><small>Outlook mailboxes</small><strong>{{ status.mailbox_count }}</strong><span class="metric-note">Connected &amp; enabled</span></div>
+  <div class="stat-card warn"><small>Could not be checked</small><strong>{{ status.errored_count }}</strong><span class="metric-note">Need reconnect</span></div>
+  <div class="stat-card good"><small>Last full check</small><strong style="font-size:18px">{{ status.last_run.finished_at|ist_dt if status.last_run else 'Never' }}</strong><span class="metric-note">Next: {{ status.next_run|ist_dt if status.next_run else 'after first check' }}</span></div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>🔴 Hold</h2><span class="muted">{{ holds|length }} account(s)</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Netflix account</th><th>Country</th><th>Outlook mailbox</th><th>Hold email subject</th><th>Hold email date</th><th>Date checked</th></tr></thead>
+      <tbody>
+      {% for h in holds %}
+        <tr>
+          <td><code>{{ h.netflix_email }}</code></td>
+          <td>{% if h.country_code %}<span title="{{ 'Read from Netflix links in the email' if h.country_source == 'link' else 'Estimated from the email language' }}">{{ h.country_code|flag }} <strong>{{ h.country_code }}</strong>{% if h.country_source != 'link' %} <small class="muted">(est.)</small>{% endif %}</span>{% else %}<span class="muted">Unknown</span>{% endif %}</td>
+          <td>{{ h.mailbox_email }}</td>
+          <td>{{ h.subject }}{% if h.match_type == 'auto' %} <span class="badge warn">auto-detected</span>{% endif %}</td>
+          <td>{{ h.received_at|ist_dt }}</td>
+          <td>{{ h.last_checked_at|ist_dt }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">{% if status.last_run %}No accounts are on hold 🎉{% else %}No check has completed yet. Press “Check now”.{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% if seen_subjects %}
+<section class="panel">
+  <div class="panel-head"><h2>Other Netflix emails seen</h2><span class="muted">Not counted as hold · add any that are hold emails in a new language</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Subject</th><th>Mailboxes</th><th></th></tr></thead>
+      <tbody>
+      {% for s in seen_subjects %}
+        <tr>
+          <td>{{ s.subject }}</td>
+          <td>{{ s.mailbox_count }}</td>
+          <td>
+            <form method="post" action="{{ url_for('hold_seen_subject_action') }}" class="inline-form" style="display:inline">
+              <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="subject" value="{{ s.subject }}">
+              <button class="btn btn-small" name="action" value="add">Add as hold</button>
+              <button class="btn btn-small" name="action" value="dismiss">Dismiss</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if cleared %}
+<section class="panel">
+  <div class="panel-head"><h2>Recently cleared</h2><span class="muted">Hold email no longer found</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Netflix account</th><th>Country</th><th>Outlook mailbox</th><th>Hold email date</th><th>Cleared on</th></tr></thead>
+      <tbody>
+      {% for h in cleared %}
+        <tr><td><code>{{ h.netflix_email }}</code></td><td>{% if h.country_code %}{{ h.country_code|flag }} {{ h.country_code }}{% else %}—{% endif %}</td><td>{{ h.mailbox_email }}</td><td>{{ h.received_at|ist_dt }}</td><td>{{ h.cleared_at|ist_dt }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if errors %}
+<section class="panel">
+  <div class="panel-head"><h2>Mailboxes that could not be checked</h2><span class="muted">{{ errors|length }}</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Mailbox</th><th>Last attempt</th><th>Error</th></tr></thead>
+      <tbody>
+      {% for e in errors %}
+        <tr><td>{{ e.mailbox_email }}</td><td>{{ e.last_checked_at|ist_dt }}</td><td class="danger">{{ e.error }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Hold subjects</h2><span class="muted">Lookback: {{ lookback_days }} days</span></div>
+  <p class="muted" style="margin-bottom:10px"><strong>Always checked</strong> ({{ builtin_subjects|length }}). Matching ignores case and dash style.</p>
+  <ol class="muted" style="margin:0 0 18px 20px;line-height:1.7">
+    {% for s in builtin_subjects %}<li>{{ s }}</li>{% endfor %}
+  </ol>
+  <p class="muted" style="margin-bottom:10px">
+    <strong>Other languages:</strong> emails sent from a <code>netflix.com</code> address are also flagged as hold when the subject contains a known “on hold / payment failed / update payment” phrase in another language.
+    Anything else Netflix sends is listed under “Other Netflix emails seen” so you can add it with one click.
+  </p>
+  <form method="post" action="{{ url_for('hold_settings_save') }}">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <p class="muted" style="margin-bottom:10px"><strong>Extra subjects</strong> (optional, one per line, matched if the subject <em>contains</em> the line):</p>
+    <textarea name="subjects" rows="3" style="width:100%" placeholder="Add more hold subjects here">{{ subjects|join('\n') }}</textarea>
+    <div class="toolbar" style="margin:12px 0 0">
+      <label class="muted">Only emails from the last
+        <input type="number" name="lookback_days" min="1" max="365" value="{{ lookback_days }}" style="width:80px"> days
+      </label>
+      <button class="btn btn-small">Save</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

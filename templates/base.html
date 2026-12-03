@@ -57,6 +57,7 @@
       <div class="nav-divider"></div>
         <a href="{{ url_for('profile') }}" class="nav-link utility-link {% if request.endpoint == 'profile' %}active{% endif %}"><b>↗</b><span>Profile</span></a>
         <a href="{{ url_for('api_guide') }}" class="nav-link utility-link {% if request.endpoint == 'api_guide' %}active{% endif %}"><b>⌘</b><span>API guide</span></a>
+        {% if is_admin_user %}<a href="{{ url_for('hold_info') }}" class="nav-link utility-link {% if request.endpoint == 'hold_info' %}active{% endif %}"><b>ⓘ</b><span>Info</span></a>{% endif %}
         <a class="logout" href="{{ url_for('logout') }}">Sign out <span>→</span></a>
     </aside>
     {% endif %}

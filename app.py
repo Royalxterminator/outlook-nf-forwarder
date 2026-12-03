@@ -12,7 +12,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 # Import bot modules
 from email_bot import storage, expiry, permissions, email_fetcher, utils, extractors
-from email_bot import mailbox_manager, microsoft_auth, microsoft_graph, mailbox_crypto
+from email_bot import mailbox_manager, microsoft_auth, microsoft_graph, mailbox_crypto, hold_monitor, hold_rules
 from email_bot.config import DATA_DIR, logger, IST, UTC, DATE_FORMAT, ADMIN_ID, SQLITE_DB_PATH
 from email_bot.api import api_bp, init_api
 from email_bot.utils import log_user_access, notify_main_admin
@@ -2105,6 +2105,90 @@ def regenerate_api_token():
         flash('Failed to regenerate token.', 'danger')
     return redirect(url_for('profile'))
 
+# ---------------------- Hold monitor (Netflix payment on hold) ----------------------
+@app.template_filter('ist_dt')
+def ist_dt_filter(value):
+    """Format an ISO timestamp (UTC) as an IST date/time string."""
+    if not value:
+        return '—'
+    try:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+        return str(value)
+    if parsed.tzinfo is None:
+        parsed = UTC.localize(parsed)
+    return parsed.astimezone(IST).strftime('%d %b %Y, %I:%M %p IST')
+
+
+@app.template_filter('flag')
+def flag_filter(code):
+    return hold_rules.flag_emoji(code)
+
+
+@app.route('/info')
+@admin_required
+def hold_info():
+    return render_template(
+        'hold_info.html',
+        status=hold_monitor.get_status(),
+        holds=hold_monitor.list_hold_accounts(),
+        cleared=hold_monitor.list_recently_cleared(),
+        errors=hold_monitor.list_check_errors(),
+        subjects=hold_monitor.get_subjects(),
+        builtin_subjects=hold_monitor.get_builtin_subjects(),
+        seen_subjects=hold_monitor.list_seen_subjects(),
+        lookback_days=hold_monitor.get_lookback_days(),
+    )
+
+
+@app.route('/info/check-now', methods=['POST'])
+@admin_required
+def hold_check_now():
+    full = request.form.get('mode') == 'full'
+    if hold_monitor.run_check_async('manual', full=full):
+        flash('Full re-scan started.' if full else 'Check started.', 'success')
+    else:
+        flash('A check is already running.', 'danger')
+    return redirect(url_for('hold_info'))
+
+
+@app.route('/info/progress')
+@admin_required
+def hold_progress():
+    status = hold_monitor.get_status()
+    running = status['running']
+    return jsonify({
+        'running': bool(running),
+        'checked': running['checked'] if running else 0,
+        'errors': running['errors'] if running else 0,
+        'total': running['total'] if running else 0,
+    })
+
+
+@app.route('/info/settings', methods=['POST'])
+@admin_required
+def hold_settings_save():
+    subjects = hold_monitor.set_subjects(request.form.get('subjects', '').splitlines())
+    try:
+        hold_monitor.set_lookback_days(int(request.form.get('lookback_days', 30)))
+    except ValueError:
+        pass
+    flash(f'Saved. {len(subjects)} extra hold subject(s) in addition to the built-in ones.', 'success')
+    return redirect(url_for('hold_info'))
+
+
+@app.route('/info/seen-subject', methods=['POST'])
+@admin_required
+def hold_seen_subject_action():
+    subject = request.form.get('subject', '').strip()
+    if subject and request.form.get('action') == 'add':
+        hold_monitor.add_subject(subject)
+        flash('Added as a hold subject. It will be used from the next check.', 'success')
+    elif subject:
+        hold_monitor.dismiss_seen_subject(subject)
+    return redirect(url_for('hold_info'))
+
+
 # ---------------------- Error Handlers ----------------------
 @app.errorhandler(404)
 def not_found(e):
@@ -2130,6 +2214,8 @@ def init_runtime():
     storage.load_admin_expiry_permissions()
 
 init_runtime()
+hold_monitor.init_schema()
+hold_monitor.start_scheduler()
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT') or os.environ.get('FLASK_PORT', 5000))
