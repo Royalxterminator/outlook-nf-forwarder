@@ -1966,6 +1966,36 @@ def mailboxes_page():
     )
 
 
+@app.route('/admin/mailboxes/export')
+@admin_required
+def mailboxes_export():
+    import io
+    from flask import send_file
+    payload = json.dumps(mailbox_manager.export_mailboxes(), indent=2).encode('utf-8')
+    return send_file(io.BytesIO(payload), mimetype='application/json', as_attachment=True,
+                     download_name='outlook_mailboxes_export.json')
+
+
+@app.route('/admin/mailboxes/import', methods=['POST'])
+@admin_required
+def mailboxes_import():
+    upload = request.files.get('export_file')
+    if not upload or not upload.filename:
+        flash('Choose an export file first.', 'danger')
+        return redirect(url_for('mailboxes_page'))
+    try:
+        data = json.loads(upload.read(2_000_000).decode('utf-8'))
+        summary = mailbox_manager.import_mailboxes(data)
+    except (ValueError, UnicodeDecodeError) as exc:
+        flash(f'Import failed: {exc}', 'danger')
+        return redirect(url_for('mailboxes_page'))
+    flash(f"Imported {len(summary['added'])} mailbox(es) with {summary['domains_added']} domain(s). "
+          f"Skipped {len(summary['skipped_mailboxes'])} already present mailbox(es) and "
+          f"{len(summary['domains_skipped'])} already mapped domain(s). Click Test on each imported mailbox.",
+          'success')
+    return redirect(url_for('mailboxes_page'))
+
+
 @app.route('/auth/microsoft/start')
 @admin_required
 def microsoft_oauth_start():

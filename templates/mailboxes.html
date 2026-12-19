@@ -28,6 +28,17 @@
 </section>
 
 <section class="panel">
+  <div class="panel-head"><h2>Move mailboxes between sites</h2></div>
+  <p class="muted" style="margin-bottom:14px">Export mailboxes and domain mappings from this site, then import the file on another site. Import only adds new items — existing mailboxes and domains are never changed. The file contains encrypted Outlook tokens, so keep it private and delete it afterwards.</p>
+  <a class="btn" href="{{ url_for('mailboxes_export') }}">⬇️ Export mailboxes</a>
+  <form method="post" action="{{ url_for('mailboxes_import') }}" enctype="multipart/form-data" style="margin-top:14px">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <input type="file" name="export_file" accept=".json,application/json" required>
+    <button class="btn btn-primary" type="submit">⬆️ Import mailboxes</button>
+  </form>
+</section>
+
+<section class="panel">
   <div class="panel-head"><h2>Active Outlook Connections</h2><span class="muted">{{ mailboxes|length }} configured</span></div>
 
   {% if not mailboxes %}

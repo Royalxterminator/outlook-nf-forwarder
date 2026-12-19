@@ -285,6 +285,97 @@ def create_or_update_mailbox(email, access_token=None, refresh_token=None, expir
     return get_mailbox(mailbox_id)
 
 
+EXPORT_FORMAT = "outlook-mailboxes-v1"
+
+
+def export_mailboxes():
+    """Export mailboxes + domain mappings (tokens stay encrypted) as a dict."""
+    items = []
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM mailbox_connections ORDER BY id").fetchall()
+        for row in rows:
+            domains = conn.execute(
+                "SELECT domain FROM mailbox_domain_mappings WHERE mailbox_id = ? ORDER BY domain",
+                (row["id"],),
+            ).fetchall()
+            items.append({
+                "email": row["email"],
+                "provider": row["provider"],
+                "auth_type": row["auth_type"],
+                "access_token_encrypted": row["access_token_encrypted"],
+                "refresh_token_encrypted": row["refresh_token_encrypted"],
+                "token_expires_at": row["token_expires_at"],
+                "enabled": bool(row["enabled"]),
+                "domains": [d["domain"] for d in domains],
+            })
+    return {"format": EXPORT_FORMAT, "exported_at": _now_utc(), "mailboxes": items}
+
+
+def import_mailboxes(data):
+    """Merge exported mailboxes into this database. ADDITIVE ONLY.
+
+    Existing mailboxes (matched by email) and existing domain mappings are never
+    modified, overwritten or removed. Returns a summary dict.
+    """
+    summary = {"added": [], "skipped_mailboxes": [], "domains_added": 0, "domains_skipped": []}
+    if not isinstance(data, dict) or data.get("format") != EXPORT_FORMAT:
+        raise ValueError("Not a valid mailbox export file.")
+    items = data.get("mailboxes")
+    if not isinstance(items, list):
+        raise ValueError("Not a valid mailbox export file.")
+
+    now = _now_utc()
+    with _connect() as conn:
+        taken = {r["domain"].lower() for r in conn.execute(
+            "SELECT domain FROM mailbox_domain_mappings").fetchall()}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            email = str(item.get("email", "")).strip().lower()
+            if not _EMAIL_RE.match(email):
+                continue
+            existing = conn.execute(
+                "SELECT id FROM mailbox_connections WHERE lower(email) = ?", (email,)
+            ).fetchone()
+            if existing:
+                summary["skipped_mailboxes"].append(email)
+                mailbox_id = None  # never touch an existing mailbox or its domains
+            else:
+                cursor = conn.execute(
+                    """INSERT INTO mailbox_connections
+                       (email, provider, auth_type, access_token_encrypted,
+                        refresh_token_encrypted, token_expires_at, enabled, status,
+                        last_error, created_at, updated_at)
+                       VALUES (?, 'microsoft', 'oauth2', ?, ?, ?, ?, 'offline', NULL, ?, ?)""",
+                    (
+                        email,
+                        item.get("access_token_encrypted"),
+                        item.get("refresh_token_encrypted"),
+                        item.get("token_expires_at"),
+                        1 if item.get("enabled", True) else 0,
+                        now, now,
+                    ),
+                )
+                mailbox_id = cursor.lastrowid
+                summary["added"].append(email)
+            for raw_domain in item.get("domains") or []:
+                domain = normalize_domain(raw_domain)
+                if not domain:
+                    continue
+                if mailbox_id is None or domain in taken:
+                    if domain in taken:
+                        summary["domains_skipped"].append(domain)
+                    continue
+                conn.execute(
+                    """INSERT INTO mailbox_domain_mappings
+                       (mailbox_id, domain, created_at, updated_at) VALUES (?, ?, ?, ?)""",
+                    (mailbox_id, domain, now, now),
+                )
+                taken.add(domain)
+                summary["domains_added"] += 1
+    return summary
+
+
 def _decrypt_pair(mailbox):
     with _connect() as conn:
         row = conn.execute(
