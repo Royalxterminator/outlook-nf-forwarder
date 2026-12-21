@@ -24,7 +24,10 @@
           <small>Public email lookup</small>
         </div>
       </div>
-      <a class="btn btn-primary btn-glow" href="{{ url_for('login') }}">Admin Login →</a>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <a class="btn" href="{{ url_for('mailboxes_page') }}">⚙ Configure Outlook</a>
+        <a class="btn btn-primary btn-glow" href="{{ url_for('login') }}">Admin Login →</a>
+      </div>
     </div>
   </div>
   {% endif %}

@@ -20,6 +20,7 @@
     {% if error %}<div class="flash danger">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('login') }}">
       <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="next" value="{{ request.args.get('next', '') }}">
       <div class="user"><label for="username">Username</label><input id="username" type="text" name="username" autocomplete="username" required></div>
       <div class="user"><label for="password">Password</label><input id="password" type="password" name="password" autocomplete="current-password" required></div>
       <div class="login-meta"><label><input type="checkbox" name="remember" id="remember"> Remember me</label><span class="muted">Admin access only</span></div>

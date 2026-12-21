@@ -474,7 +474,7 @@ def admin_required(f):
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
             flash('Please log in first.', 'warning')
-            return redirect(url_for('login'))
+            return redirect(url_for('login', next=request.path))
         user = get_web_user_by_id(session['user_id'])
         if not user or not user['approved'] or user['role'] not in ('admin', 'super_admin'):
             session.clear()
@@ -537,7 +537,10 @@ def login():
             session.permanent = remember
             flash('Logged in successfully.', 'success')
             logger.info(f"User '{username}' logged in successfully.")
+            next_url = (request.form.get('next') or request.args.get('next') or '').strip()
             if user['role'] in ('admin', 'super_admin'):
+                if next_url.startswith('/') and not next_url.startswith('//'):
+                    return redirect(next_url)
                 return redirect(url_for('dashboard'))
             else:
                 return redirect(url_for('my_emails_page'))
