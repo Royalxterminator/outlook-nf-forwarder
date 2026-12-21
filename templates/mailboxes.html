@@ -27,6 +27,7 @@
   {% endif %}
 </section>
 
+{% if is_admin_user %}
 <section class="panel">
   <div class="panel-head"><h2>Move mailboxes between sites</h2></div>
   <p class="muted" style="margin-bottom:14px">Export mailboxes and domain mappings from this site, then import the file on another site. Import only adds new items — existing mailboxes and domains are never changed. The file contains encrypted Outlook tokens, so keep it private and delete it afterwards.</p>
@@ -37,6 +38,7 @@
     <button class="btn btn-primary" type="submit">⬆️ Import mailboxes</button>
   </form>
 </section>
+{% endif %}
 
 <section class="panel">
   <div class="panel-head"><h2>Active Outlook Connections</h2><span class="muted">{{ mailboxes|length }} configured</span></div>
@@ -61,10 +63,12 @@
           <div class="domain-list">
             {% for d in mb.domains %}
             <span class="domain-chip">@{{ d.domain }}
+              {% if is_admin_user %}
               <form method="post" action="{{ url_for('mailbox_remove_domain', mailbox_id=mb.id, domain_id=d.id) }}" class="inline-form chip-form">
                 <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                 <button class="chip-remove" title="Remove domain">×</button>
               </form>
+              {% endif %}
             </span>
             {% endfor %}
           </div>
@@ -90,10 +94,12 @@
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <button class="btn btn-small">Test</button>
           </form>
+          {% if is_admin_user %}
           <form method="post" action="{{ url_for('mailbox_remove', mailbox_id=mb.id) }}" onsubmit="return confirm('Remove mailbox {{ mb.email }} and all its domain mappings? This also deletes the stored OAuth tokens.')">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <button class="btn btn-small btn-danger">Remove</button>
           </form>
+          {% endif %}
         </div>
       </div>
     {% endfor %}
