@@ -20,15 +20,17 @@ Also falls back to raw forwarded email text (Netflix SRC footer + reset link).
 """
 
 import io
+import os
 import re
 import csv
+import json
 import threading
 from datetime import datetime, timedelta, timezone
 
-from email_bot.config import logger, bot
+from email_bot.config import logger, bot, ADMIN_ID, DATA_DIR
 from email_bot import mailbox_manager, extractors
 from email_bot.utils import clean_url
-from email_bot.permissions import is_admin
+from email_bot.permissions import is_admin, is_super_admin
 
 # Netflix reset link: https://www.netflix.com/password?nftoken=... (and clone domains)
 _RESET_LINK_RE = re.compile(r'https?://\S*password\?[^\s"\'<>)\]]+', re.IGNORECASE)
@@ -38,6 +40,50 @@ _PASSWORD_KEYWORDS = ("password:", "pass:", "pass-", "pw:", "new_password:", "ne
 
 DEFAULT_COUNTRY = "US"
 RESET_WINDOW_HOURS = 1
+
+ALLOWED_FILE = os.path.join(DATA_DIR, "reset_bot_allowed.json")
+ALLOWED_USERS = set()
+
+
+def _load_allowed():
+    global ALLOWED_USERS
+    try:
+        with open(ALLOWED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            ALLOWED_USERS = {int(x) for x in data if str(x).strip().lstrip("-").isdigit()}
+        else:
+            ALLOWED_USERS = set()
+    except Exception:
+        ALLOWED_USERS = set()
+
+
+def _save_allowed():
+    try:
+        with open(ALLOWED_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(ALLOWED_USERS), f)
+    except Exception as exc:
+        logger.error("reset_csv_bot: could not save allowed users: %s", exc)
+
+
+def can_use(user_id):
+    return is_admin(user_id) or user_id in ALLOWED_USERS
+
+
+def add_allowed(user_id):
+    ALLOWED_USERS.add(user_id)
+    _save_allowed()
+
+
+def remove_allowed(user_id):
+    if user_id in ALLOWED_USERS:
+        ALLOWED_USERS.discard(user_id)
+        _save_allowed()
+        return True
+    return False
+
+
+_load_allowed()
 
 
 # --------------------------------------------------------------------------
@@ -298,6 +344,7 @@ _USAGE = (
     "connected mailboxes.\n\n"
     "I'll reply with a CSV (reset_link,country_code,new_password) you can forward "
     "directly to the reset setter bot.\n\n"
+    "Admin: /allow <id>  /remove <id>  /allowed\n"
     "Commands: /reset"
 )
 
@@ -332,15 +379,15 @@ def _process_text(chat_id, text):
 
 
 def _handle_text(message):
-    if not is_admin(message.chat.id):
-        bot.reply_to(message, "⛔ This tool is admin-only.")
+    if not can_use(message.chat.id):
+        bot.reply_to(message, "⛔ You don't have access to this tool.")
         return
     _process_text(message.chat.id, message.text)
 
 
 def _handle_document(message):
-    if not is_admin(message.chat.id):
-        bot.reply_to(message, "⛔ This tool is admin-only.")
+    if not can_use(message.chat.id):
+        bot.reply_to(message, "⛔ You don't have access to this tool.")
         return
     try:
         file_info = bot.get_file(message.document.file_id)
@@ -352,14 +399,77 @@ def _handle_document(message):
     _process_text(message.chat.id, content)
 
 
+def _allowed_list_text():
+    lines = ["🔓 Allowed users for reset CSV bot:"]
+    try:
+        lines.append(f"  • Owner: {int(ADMIN_ID)}")
+    except (TypeError, ValueError):
+        pass
+    if ALLOWED_USERS:
+        for uid in sorted(ALLOWED_USERS):
+            lines.append(f"  • {uid}")
+    else:
+        lines.append("  • (no extra users)")
+    return "\n".join(lines)
+
+
+def _handle_allow(message):
+    if not is_super_admin(message.chat.id):
+        bot.reply_to(message, "⛔ Only the owner can manage access.")
+        return
+    args = (message.text or "").split()
+    if len(args) < 2:
+        bot.reply_to(message, "Usage: /allow <user_id>\n\n" + _allowed_list_text())
+        return
+    try:
+        uid = int(args[1])
+    except ValueError:
+        bot.reply_to(message, "Invalid user ID. Usage: /allow <user_id>")
+        return
+    add_allowed(uid)
+    bot.reply_to(message, f"✅ User {uid} can now use the reset CSV bot.\n\n" + _allowed_list_text())
+
+
+def _handle_remove(message):
+    if not is_super_admin(message.chat.id):
+        bot.reply_to(message, "⛔ Only the owner can manage access.")
+        return
+    args = (message.text or "").split()
+    if len(args) < 2:
+        bot.reply_to(message, "Usage: /remove <user_id>\n\n" + _allowed_list_text())
+        return
+    try:
+        uid = int(args[1])
+    except ValueError:
+        bot.reply_to(message, "Invalid user ID. Usage: /remove <user_id>")
+        return
+    if remove_allowed(uid):
+        bot.reply_to(message, f"✅ User {uid} removed.\n\n" + _allowed_list_text())
+    else:
+        bot.reply_to(message, f"User {uid} was not in the allowed list.")
+
+
 def register_handlers():
     if not bot:
         return
 
     @bot.message_handler(commands=["start", "help", "reset", "tier2", "resetcsv"])
     def _cmd_reset(message):
-        if is_admin(message.chat.id):
+        if can_use(message.chat.id):
             bot.reply_to(message, _USAGE)
+
+    @bot.message_handler(commands=["allow"])
+    def _cmd_allow(message):
+        _handle_allow(message)
+
+    @bot.message_handler(commands=["remove"])
+    def _cmd_remove(message):
+        _handle_remove(message)
+
+    @bot.message_handler(commands=["allowed"])
+    def _cmd_allowed(message):
+        if is_super_admin(message.chat.id):
+            bot.reply_to(message, _allowed_list_text())
 
     @bot.message_handler(func=lambda m: bool(m.text), content_types=["text"])
     def _on_text(message):
