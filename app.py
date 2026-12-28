@@ -13,6 +13,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # Import bot modules
 from email_bot import storage, expiry, permissions, email_fetcher, utils, extractors
 from email_bot import mailbox_manager, microsoft_auth, microsoft_graph, mailbox_crypto, hold_monitor, hold_rules
+from email_bot import reset_csv_bot
 from email_bot.config import DATA_DIR, logger, IST, UTC, DATE_FORMAT, ADMIN_ID, SQLITE_DB_PATH
 from email_bot.api import api_bp, init_api
 from email_bot.utils import log_user_access, notify_main_admin
@@ -2237,10 +2238,32 @@ def not_found(e):
 def server_error(e):
     return render_template('error.html', code=500, title='Server Error', message='An internal error occurred.'), 500
 
+_BOT_LOCK_FILE = None
+
+
 def start_bot_worker():
-    """Web-only deployment: the Telegram bot worker is not started."""
-    logger.info('Web-only mode: Telegram bot worker disabled.')
-    return None
+    """Start the Telegram bot worker when BOT_TOKEN is configured.
+
+    Uses an exclusive file lock so that, under gunicorn with multiple workers,
+    only one worker polls Telegram (avoids 409 conflicts from getUpdates).
+    """
+    from email_bot.config import bot, DATA_DIR
+    if bot is None:
+        logger.info('Web-only mode: Telegram bot worker disabled.')
+        return None
+    global _BOT_LOCK_FILE
+    lock_path = os.path.join(DATA_DIR, 'reset_csv_bot.lock')
+    try:
+        import fcntl
+        lock_file = open(lock_path, 'w')
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, ImportError):
+        logger.info('Telegram bot worker: another process holds the lock; skipping polling.')
+        return None
+    _BOT_LOCK_FILE = lock_file
+    reset_csv_bot.start_polling()
+    logger.info('Telegram bot worker started.')
+    return bot
 
 def init_runtime():
     storage.init_sqlite_database()
@@ -2255,6 +2278,8 @@ def init_runtime():
 init_runtime()
 hold_monitor.init_schema()
 hold_monitor.start_scheduler()
+
+start_bot_worker()
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT') or os.environ.get('FLASK_PORT', 5000))

@@ -1,0 +1,385 @@
+"""Tier 2 Assisted Password Reset CSV builder (Telegram bot).
+
+Takes pasted reset links / emails plus a new password and produces a CSV in the
+format expected by the reset setter bot::
+
+    reset_link,country_code,new_password
+
+Country code resolution order:
+    1. Explicit country code on the line (e.g. ``<link> IN MyPass99``)
+    2. The account region extracted from the matching email's SRC footer
+       (searched across the connected Outlook mailboxes in the database)
+    3. ``US`` (the reset bot's default)
+
+Supports three input shapes per line:
+    * ``<reset_link> [CC] <password>``
+    * ``<email> [CC] <password>``  (fetches the reset link + region from mailboxes)
+    * a global ``password: <value>`` line applied to every row without its own
+
+Also falls back to raw forwarded email text (Netflix SRC footer + reset link).
+"""
+
+import io
+import re
+import csv
+import threading
+from datetime import datetime, timedelta, timezone
+
+from email_bot.config import logger, bot
+from email_bot import mailbox_manager, extractors
+from email_bot.utils import clean_url
+from email_bot.permissions import is_admin
+
+# Netflix reset link: https://www.netflix.com/password?nftoken=... (and clone domains)
+_RESET_LINK_RE = re.compile(r'https?://\S*password\?[^\s"\'<>)\]]+', re.IGNORECASE)
+_EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}')
+
+_PASSWORD_KEYWORDS = ("password:", "pass:", "pass-", "pw:", "new_password:", "new password:", "newpassword:", "new password -")
+
+DEFAULT_COUNTRY = "US"
+RESET_WINDOW_HOURS = 48
+
+
+# --------------------------------------------------------------------------
+# Parsing helpers
+# --------------------------------------------------------------------------
+
+def _is_country_code(token):
+    if not token:
+        return False
+    return token.upper() in extractors.FLAG_EMOJIS
+
+
+def _split_tokens(text):
+    return [t for t in re.split(r'[\s,;|]+', (text or '')) if t]
+
+
+def _parse_credentials(remaining_text):
+    """Return (country_code, password) from tokens that follow a link/email."""
+    tokens = _split_tokens(remaining_text)
+    cleaned = []
+    for t in tokens:
+        low = t.lower()
+        if low in _PASSWORD_KEYWORDS:
+            continue
+        for kw in ("password:", "pass:", "pass-", "pw:", "new_password:", "newpassword:"):
+            if low.startswith(kw) and len(t) > len(kw):
+                t = t[len(kw):]
+                break
+        cleaned.append(t)
+
+    if not cleaned:
+        return None, None
+    password = cleaned[-1]
+    country = None
+    for t in cleaned[:-1]:
+        if _is_country_code(t):
+            country = t.upper()
+            break
+    return country, password
+
+
+# --------------------------------------------------------------------------
+# Mailbox-backed lookups
+# --------------------------------------------------------------------------
+
+def _link_token(link):
+    m = re.search(r'[?&](?:nftoken|token|code)=([^&\s]+)', link, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _reset_threshold():
+    return datetime.now(timezone.utc) - timedelta(hours=RESET_WINDOW_HOURS)
+
+
+def find_region_for_link(link):
+    """Search connected mailboxes for an email containing this reset link and
+    return its account region code, or None when not found."""
+    link_clean = clean_url(link)
+    token = _link_token(link_clean)
+    threshold = _reset_threshold()
+    try:
+        mailboxes = mailbox_manager.list_mailboxes()
+    except Exception as exc:
+        logger.warning("reset_csv_bot: could not list mailboxes: %s", exc)
+        return None
+
+    for mailbox in mailboxes:
+        if not mailbox.get("enabled"):
+            continue
+        try:
+            messages = mailbox_manager.list_recent_messages(mailbox, threshold)
+        except Exception as exc:
+            logger.warning("reset_csv_bot: listing failed for %s: %s", mailbox.get("email"), exc)
+            continue
+        for message in messages:
+            try:
+                payload = mailbox_manager.download_message_payload(mailbox, message)
+            except Exception:
+                continue
+            body = payload.get("text") or ""
+            if token and token in body:
+                region = extractors.extract_account_region(body)
+                if region:
+                    return region
+            elif link_clean and link_clean in body:
+                region = extractors.extract_account_region(body)
+                if region:
+                    return region
+    return None
+
+
+def lookup_reset_for_email(email):
+    """Return (reset_link, region, error) for an account email address."""
+    try:
+        mailbox, mode, error = mailbox_manager.resolve_mailbox_for_term(email)
+    except Exception as exc:
+        logger.warning("reset_csv_bot: resolve failed for %s: %s", email, exc)
+        return None, None, "Mailbox lookup failed."
+    if mailbox is None:
+        return None, None, error or "No mailbox configured for this address."
+    threshold = _reset_threshold()
+    try:
+        payloads = mailbox_manager.fetch_matching_payloads(mailbox, mode, email.strip().lower(), threshold)
+    except Exception as exc:
+        return None, None, f"Mailbox error: {exc}"
+    for payload in payloads:
+        body = payload.get("text") or ""
+        link = extractors.extract_reset_link(body)
+        if link != "No reset link found.":
+            region = extractors.extract_account_region(body)
+            return link, region, None
+    return None, None, "No reset email found for this address."
+
+
+# --------------------------------------------------------------------------
+# Input parsing -> rows
+# --------------------------------------------------------------------------
+
+def parse_reset_input(text):
+    """Parse a message into a list of request dicts plus warnings.
+
+    Each request: {"kind": "link"|"email", "value": str, "country": str|None,
+                   "password": str|None, "raw_region": str|None}
+    """
+    text = (text or "").strip()
+    if not text:
+        return [], [], None
+
+    requests = []
+    global_password = None
+    warnings = []
+
+    has_src = "SRC:" in text or "src:" in text
+    text_region = extractors.extract_account_region(text) if has_src else None
+
+    lines = text.splitlines()
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        lower = line.lower()
+        if lower.startswith(_PASSWORD_KEYWORDS):
+            global_password = line.split(":", 1)[-1].strip() if ":" in line else line.split(None, 1)[-1].strip()
+            if not global_password:
+                warnings.append(f"Ignored empty global password line: {raw_line!r}")
+            continue
+
+        link_match = _RESET_LINK_RE.search(line)
+        email_match = _EMAIL_RE.search(line)
+
+        if link_match:
+            link = clean_url(link_match.group(0))
+            remaining = line.replace(link_match.group(0), " ", 1)
+            country, password = _parse_credentials(remaining)
+            requests.append({"kind": "link", "value": link, "country": country,
+                             "password": password, "raw_region": None})
+        elif email_match and not has_src:
+            email = email_match.group(0)
+            remaining = line.replace(email_match.group(0), " ", 1)
+            country, password = _parse_credentials(remaining)
+            requests.append({"kind": "email", "value": email, "country": country,
+                             "password": password, "raw_region": None})
+        elif not has_src:
+            warnings.append(f"Skipped unrecognized line: {raw_line!r}")
+
+    # Raw forwarded email: if the whole text carries a Netflix SRC footer, use
+    # its region for a single link row that has no explicit country.
+    if has_src and text_region:
+        unresolved_links = [q for q in requests if q["kind"] == "link" and not q["country"]]
+        if len(unresolved_links) == 1:
+            unresolved_links[0]["raw_region"] = text_region
+
+    return requests, warnings, global_password
+
+
+def resolve_requests(requests, global_password):
+    """Resolve every request into final CSV rows, collecting warnings."""
+    rows = []
+    warnings = []
+    for req in requests:
+        password = req["password"] or global_password
+        if not password:
+            warnings.append(f"No password for {req['value']} (and no global password). Skipped.")
+            continue
+
+        link = None
+        country = req["country"]
+
+        if req["kind"] == "link":
+            link = req["value"]
+            if not country:
+                country = req["raw_region"] or find_region_for_link(link)
+        else:
+            fetched_link, region, error = lookup_reset_for_email(req["value"])
+            if fetched_link is None:
+                warnings.append(f"{req['value']}: {error}")
+                continue
+            link = fetched_link
+            if not country:
+                country = region
+
+        if not country:
+            country = DEFAULT_COUNTRY
+
+        rows.append({"reset_link": link, "country_code": country.upper(), "new_password": password})
+    return rows, warnings
+
+
+def build_csv(rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["reset_link", "country_code", "new_password"])
+    for row in rows:
+        writer.writerow([row["reset_link"], row["country_code"], row["new_password"]])
+    return buf.getvalue()
+
+
+def _summary(rows, warnings):
+    parts = []
+    if rows:
+        parts.append(f"✅ {len(rows)} row(s) ready:")
+        for row in rows:
+            parts.append(f"  • {row['reset_link'][:60]}… → {row['country_code']} | {row['new_password']}")
+    if warnings:
+        parts.append("\n⚠️ Warnings:")
+        for w in warnings:
+            parts.append(f"  • {w}")
+    return "\n".join(parts)
+
+
+# --------------------------------------------------------------------------
+# Telegram handlers
+# --------------------------------------------------------------------------
+
+_USAGE = (
+    "🔐 Tier 2 — Assisted Password Reset CSV\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "Paste reset links + new password (country defaults to US, or auto-detected "
+    "from the email region in your connected mailboxes):\n\n"
+    "  https://www.netflix.com/password?nftoken=abc MyNewPass99\n"
+    "  https://www.netflix.com/password?nftoken=abc IN MyNewPass99\n\n"
+    "Bulk: paste multiple lines, or use a global password:\n\n"
+    "  password: MyNewPass99\n"
+    "  https://www.netflix.com/password?nftoken=abc\n"
+    "  https://www.netflix.com/password?nftoken=xyz IN\n\n"
+    "You can also paste account emails (reset link + region fetched from mailboxes):\n\n"
+    "  shared@example.com MyNewPass99\n\n"
+    "I'll reply with a CSV (reset_link,country_code,new_password) you can forward "
+    "directly to the reset setter bot.\n\n"
+    "Commands: /reset"
+)
+
+
+def _process_text(chat_id, text):
+    requests, warnings, global_password = parse_reset_input(text)
+    if not requests:
+        if not warnings:
+            bot.send_message(chat_id, _USAGE)
+            return
+        bot.send_message(chat_id, "No valid reset links/emails found.\n\n" + _summary([], warnings))
+        return
+
+    rows, resolve_warnings = resolve_requests(requests, global_password)
+    warnings = warnings + resolve_warnings
+
+    if not rows:
+        bot.send_message(chat_id, "Nothing to export.\n\n" + _summary([], warnings))
+        return
+
+    csv_text = build_csv(rows)
+    csv_bytes = csv_text.encode("utf-8-sig")
+    caption = _summary(rows, warnings)
+
+    bot.send_document(
+        chat_id,
+        io.BytesIO(csv_bytes),
+        visible_file_name="reset_bulk.csv",
+        caption=caption[:1024],
+    )
+
+
+def _handle_text(message):
+    if not is_admin(message.chat.id):
+        bot.reply_to(message, "⛔ This tool is admin-only.")
+        return
+    _process_text(message.chat.id, message.text)
+
+
+def _handle_document(message):
+    if not is_admin(message.chat.id):
+        bot.reply_to(message, "⛔ This tool is admin-only.")
+        return
+    try:
+        file_info = bot.get_file(message.document.file_id)
+        downloaded = bot.download_file(file_info.file_path)
+        content = downloaded.decode("utf-8", errors="ignore")
+    except Exception as exc:
+        bot.reply_to(message, f"Could not read file: {exc}")
+        return
+    _process_text(message.chat.id, content)
+
+
+def register_handlers():
+    if not bot:
+        return
+
+    @bot.message_handler(commands=["start", "help", "reset", "tier2", "resetcsv"])
+    def _cmd_reset(message):
+        if is_admin(message.chat.id):
+            bot.reply_to(message, _USAGE)
+
+    @bot.message_handler(func=lambda m: bool(m.text), content_types=["text"])
+    def _on_text(message):
+        try:
+            _handle_text(message)
+        except Exception as exc:
+            logger.exception("reset_csv_bot: text handler failed")
+            bot.reply_to(message, f"Error: {exc}")
+
+    @bot.message_handler(content_types=["document"])
+    def _on_document(message):
+        try:
+            _handle_document(message)
+        except Exception as exc:
+            logger.exception("reset_csv_bot: document handler failed")
+            bot.reply_to(message, f"Error: {exc}")
+
+    logger.info("reset_csv_bot: handlers registered.")
+
+
+def start_polling():
+    if not bot:
+        logger.warning("reset_csv_bot: BOT_TOKEN not set, bot disabled.")
+        return
+    register_handlers()
+    thread = threading.Thread(
+        target=bot.infinity_polling,
+        kwargs={"timeout": 30, "long_polling_timeout": 30},
+        name="reset-csv-bot",
+        daemon=True,
+    )
+    thread.start()
+    logger.info("reset_csv_bot: polling started.")
+    return thread
