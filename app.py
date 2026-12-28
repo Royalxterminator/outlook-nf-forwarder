@@ -474,7 +474,7 @@ def admin_required(f):
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
             flash('Please log in first.', 'warning')
-            return redirect(url_for('login', next=request.path))
+            return redirect(url_for('login'))
         user = get_web_user_by_id(session['user_id'])
         if not user or not user['approved'] or user['role'] not in ('admin', 'super_admin'):
             session.clear()
@@ -537,10 +537,7 @@ def login():
             session.permanent = remember
             flash('Logged in successfully.', 'success')
             logger.info(f"User '{username}' logged in successfully.")
-            next_url = (request.form.get('next') or request.args.get('next') or '').strip()
             if user['role'] in ('admin', 'super_admin'):
-                if next_url.startswith('/') and not next_url.startswith('//'):
-                    return redirect(next_url)
                 return redirect(url_for('dashboard'))
             else:
                 return redirect(url_for('my_emails_page'))
@@ -1957,7 +1954,7 @@ def change_admin_password():
 
 # ---------------------- Outlook Mailbox Management (Microsoft OAuth) ----------------------
 @app.route('/admin/mailboxes')
-# TEMP: @admin_required disabled for quick Outlook setup
+@admin_required
 def mailboxes_page():
     mailboxes = mailbox_manager.list_mailboxes()
     return render_template(
@@ -2000,7 +1997,7 @@ def mailboxes_import():
 
 
 @app.route('/auth/microsoft/start')
-# TEMP: @admin_required disabled for quick Outlook setup
+@admin_required
 def microsoft_oauth_start():
     if not microsoft_auth.microsoft_config_present():
         flash('Microsoft OAuth is not configured. Check MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET and MICROSOFT_REDIRECT_URI.', 'danger')
@@ -2016,7 +2013,7 @@ def microsoft_oauth_start():
 
 @app.route('/auth/microsoft/callback')
 @app.route('/admin/outlook/oauth/callback')
-# TEMP: @admin_required disabled for quick Outlook setup
+@admin_required
 def microsoft_oauth_callback():
     expected_state = session.pop('microsoft_oauth_state', None)
     supplied_state = request.args.get('state')
@@ -2060,7 +2057,7 @@ def microsoft_oauth_callback():
 
 
 @app.route('/admin/mailboxes/<int:mailbox_id>/add-domain', methods=['POST'])
-# TEMP: @admin_required disabled for quick Outlook setup
+@admin_required
 def mailbox_add_domain(mailbox_id):
     domain = (request.form.get('domain') or '').strip()
     ok, message = mailbox_manager.add_domain(mailbox_id, domain)
@@ -2079,7 +2076,7 @@ def mailbox_remove_domain(mailbox_id, domain_id):
 
 
 @app.route('/admin/mailboxes/<int:mailbox_id>/test', methods=['POST'])
-# TEMP: @admin_required disabled for quick Outlook setup
+@admin_required
 def mailbox_test(mailbox_id):
     ok, message = mailbox_manager.test_mailbox(mailbox_id)
     flash(message, 'success' if ok else 'danger')
