@@ -266,10 +266,24 @@ def parse_reset_input(text):
     return requests, warnings, global_password
 
 
+def _retry_line(email, country, password):
+    """Format a failed email request so it can be copy-pasted straight back."""
+    parts = [email]
+    if country:
+        parts.append(country)
+    parts.append(password)
+    return " ".join(parts)
+
+
 def resolve_requests(requests, global_password):
-    """Resolve every request into final CSV rows, collecting warnings."""
+    """Resolve every request into final CSV rows, collecting warnings.
+
+    Returns ``(rows, warnings, retry_lines)`` where ``retry_lines`` holds the
+    failed email requests formatted so they can be copy-pasted back to the bot.
+    """
     rows = []
     warnings = []
+    retry_lines = []
     for req in requests:
         password = req["password"] or global_password
         if not password:
@@ -287,6 +301,7 @@ def resolve_requests(requests, global_password):
             fetched_link, region, error = lookup_reset_for_email(req["value"])
             if fetched_link is None:
                 warnings.append(f"{req['value']}: {error}")
+                retry_lines.append(_retry_line(req["value"], country, password))
                 continue
             link = fetched_link
             if not country:
@@ -296,7 +311,7 @@ def resolve_requests(requests, global_password):
             country = DEFAULT_COUNTRY
 
         rows.append({"reset_link": link, "country_code": country.upper(), "new_password": password})
-    return rows, warnings
+    return rows, warnings, retry_lines
 
 
 def build_csv(rows):
@@ -320,6 +335,18 @@ def _error_summary(warnings):
     for w in warnings:
         lines.append(f"  • {w}")
     return "\n".join(lines)
+
+
+def _retry_summary(retry_lines):
+    return "🔁 Retry these (copy & paste back):\n" + "\n".join(retry_lines)
+
+
+def _errors_and_retry(warnings, retry_lines):
+    parts = [_error_summary(warnings)]
+    if retry_lines:
+        parts.append("")
+        parts.append(_retry_summary(retry_lines))
+    return "\n".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -368,11 +395,11 @@ def _process_text(chat_id, text):
         bot.send_message(chat_id, _error_summary(warnings))
         return
 
-    rows, resolve_warnings = resolve_requests(requests, global_password)
+    rows, resolve_warnings, retry_lines = resolve_requests(requests, global_password)
     warnings = warnings + resolve_warnings
 
     if not rows:
-        bot.send_message(chat_id, _error_summary(warnings))
+        bot.send_message(chat_id, _errors_and_retry(warnings, retry_lines))
         return
 
     csv_text = build_csv(rows)
@@ -384,8 +411,8 @@ def _process_text(chat_id, text):
         visible_file_name="reset_bulk.csv",
     )
     bot.send_message(chat_id, _success_summary(rows))
-    if warnings:
-        bot.send_message(chat_id, _error_summary(warnings))
+    if warnings or retry_lines:
+        bot.send_message(chat_id, _errors_and_retry(warnings, retry_lines))
 
 
 def _handle_text(message):
