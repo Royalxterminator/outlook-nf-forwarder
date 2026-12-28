@@ -275,42 +275,50 @@ def _retry_line(email, country, password):
     return " ".join(parts)
 
 
-def resolve_requests(requests, global_password):
+def resolve_requests(requests, global_password, progress_cb=None):
     """Resolve every request into final CSV rows, collecting warnings.
 
     Returns ``(rows, warnings, retry_lines)`` where ``retry_lines`` holds the
     failed email requests formatted so they can be copy-pasted back to the bot.
+
+    ``progress_cb`` is called with the number of requests processed so far.
     """
     rows = []
     warnings = []
     retry_lines = []
+    processed = 0
     for req in requests:
-        password = req["password"] or global_password
-        if not password:
-            warnings.append(f"No password for {req['value']} (and no global password). Skipped.")
-            continue
-
-        link = None
-        country = req["country"]
-
-        if req["kind"] == "link":
-            link = req["value"]
-            if not country:
-                country = req["raw_region"] or find_region_for_link(link)
-        else:
-            fetched_link, region, error = lookup_reset_for_email(req["value"])
-            if fetched_link is None:
-                warnings.append(f"{req['value']}: {error}")
-                retry_lines.append(_retry_line(req["value"], country, password))
+        try:
+            password = req["password"] or global_password
+            if not password:
+                warnings.append(f"No password for {req['value']} (and no global password). Skipped.")
                 continue
-            link = fetched_link
+
+            link = None
+            country = req["country"]
+
+            if req["kind"] == "link":
+                link = req["value"]
+                if not country:
+                    country = req["raw_region"] or find_region_for_link(link)
+            else:
+                fetched_link, region, error = lookup_reset_for_email(req["value"])
+                if fetched_link is None:
+                    warnings.append(f"{req['value']}: {error}")
+                    retry_lines.append(_retry_line(req["value"], country, password))
+                    continue
+                link = fetched_link
+                if not country:
+                    country = region
+
             if not country:
-                country = region
+                country = DEFAULT_COUNTRY
 
-        if not country:
-            country = DEFAULT_COUNTRY
-
-        rows.append({"reset_link": link, "country_code": country.upper(), "new_password": password})
+            rows.append({"reset_link": link, "country_code": country.upper(), "new_password": password})
+        finally:
+            processed += 1
+            if progress_cb:
+                progress_cb(processed)
     return rows, warnings, retry_lines
 
 
@@ -347,6 +355,12 @@ def _errors_and_retry(warnings, retry_lines):
         parts.append("")
         parts.append(_retry_summary(retry_lines))
     return "\n".join(parts)
+
+
+def _progress_bar(done, total):
+    width = 10
+    filled = int(width * done / total) if total else width
+    return f"[" + "█" * filled + "░" * (width - filled) + f"] {done}/{total}"
 
 
 # --------------------------------------------------------------------------
@@ -395,8 +409,35 @@ def _process_text(chat_id, text):
         bot.send_message(chat_id, _error_summary(warnings))
         return
 
-    rows, resolve_warnings, retry_lines = resolve_requests(requests, global_password)
+    total = len(requests)
+    progress_msg = None
+    last_bar = {"text": None}
+
+    if total > 1:
+        progress_msg = bot.send_message(chat_id, f"⏳ Processing… {_progress_bar(0, total)}")
+    elif total == 1:
+        progress_msg = bot.send_message(chat_id, "⏳ Processing…")
+
+    def _on_progress(done):
+        if not progress_msg:
+            return
+        new_text = f"⏳ Processing… {_progress_bar(done, total)}"
+        if new_text == last_bar["text"]:
+            return
+        last_bar["text"] = new_text
+        try:
+            bot.edit_message_text(new_text, chat_id, progress_msg.message_id)
+        except Exception as exc:
+            logger.debug("reset_csv_bot: progress edit failed: %s", exc)
+
+    rows, resolve_warnings, retry_lines = resolve_requests(requests, global_password, _on_progress)
     warnings = warnings + resolve_warnings
+
+    if progress_msg:
+        try:
+            bot.delete_message(chat_id, progress_msg.message_id)
+        except Exception as exc:
+            logger.debug("reset_csv_bot: progress delete failed: %s", exc)
 
     if not rows:
         bot.send_message(chat_id, _errors_and_retry(warnings, retry_lines))
