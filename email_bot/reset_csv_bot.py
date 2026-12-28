@@ -349,6 +349,16 @@ _USAGE = (
 )
 
 
+_HELP = (
+    "📋 Commands:\n"
+    "/reset — build reset CSV\n"
+    "/help — show commands\n"
+    "/allow <user_id> — grant access (owner)\n"
+    "/remove <user_id> — revoke access (owner)\n"
+    "/allowed — list allowed users (owner)"
+)
+
+
 def _process_text(chat_id, text):
     requests, warnings, global_password = parse_reset_input(text)
     if not requests:
@@ -453,7 +463,12 @@ def register_handlers():
     if not bot:
         return
 
-    @bot.message_handler(commands=["start", "help", "reset", "tier2", "resetcsv"])
+    @bot.message_handler(commands=["help"])
+    def _cmd_help(message):
+        if can_use(message.chat.id):
+            bot.reply_to(message, _HELP)
+
+    @bot.message_handler(commands=["start", "reset", "tier2", "resetcsv"])
     def _cmd_reset(message):
         if can_use(message.chat.id):
             bot.reply_to(message, _USAGE)
