@@ -37,7 +37,7 @@ _EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}')
 _PASSWORD_KEYWORDS = ("password:", "pass:", "pass-", "pw:", "new_password:", "new password:", "newpassword:", "new password -")
 
 DEFAULT_COUNTRY = "US"
-RESET_WINDOW_HOURS = 48
+RESET_WINDOW_HOURS = 1
 
 
 # --------------------------------------------------------------------------
