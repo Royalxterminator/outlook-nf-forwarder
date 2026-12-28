@@ -202,7 +202,13 @@ def parse_reset_input(text):
             requests.append({"kind": "email", "value": email, "country": country,
                              "password": password, "raw_region": None})
         elif not has_src:
-            warnings.append(f"Skipped unrecognized line: {raw_line!r}")
+            # A single-token line that is not an email/link/country code is
+            # treated as the shared password for all rows (e.g. "winter@99").
+            tokens = _split_tokens(line)
+            if len(tokens) == 1 and not _is_country_code(tokens[0]):
+                global_password = tokens[0]
+            else:
+                warnings.append(f"Skipped unrecognized line: {raw_line!r}")
 
     # Raw forwarded email: if the whole text carries a Netflix SRC footer, use
     # its region for a single link row that has no explicit country.
@@ -280,12 +286,15 @@ _USAGE = (
     "from the email region in your connected mailboxes):\n\n"
     "  https://www.netflix.com/password?nftoken=abc MyNewPass99\n"
     "  https://www.netflix.com/password?nftoken=abc IN MyNewPass99\n\n"
-    "Bulk: paste multiple lines, or use a global password:\n\n"
+    "Bulk emails with one shared password (put the password on its own line):\n\n"
+    "  JoshuaMeyer46562@hotmail.com\n"
+    "  ChristinaRiggsG4M49525@hotmail.com\n"
+    "  winter@99\n\n"
+    "Or a global password line:\n\n"
     "  password: MyNewPass99\n"
-    "  https://www.netflix.com/password?nftoken=abc\n"
-    "  https://www.netflix.com/password?nftoken=xyz IN\n\n"
-    "You can also paste account emails (reset link + region fetched from mailboxes):\n\n"
-    "  shared@example.com MyNewPass99\n\n"
+    "  https://www.netflix.com/password?nftoken=abc\n\n"
+    "Each email's reset link + region is fetched automatically from your "
+    "connected mailboxes.\n\n"
     "I'll reply with a CSV (reset_link,country_code,new_password) you can forward "
     "directly to the reset setter bot.\n\n"
     "Commands: /reset"
