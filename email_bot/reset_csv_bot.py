@@ -262,17 +262,18 @@ def build_csv(rows):
     return buf.getvalue()
 
 
-def _summary(rows, warnings):
-    parts = []
-    if rows:
-        parts.append(f"✅ {len(rows)} row(s) ready:")
-        for row in rows:
-            parts.append(f"  • {row['reset_link'][:60]}… → {row['country_code']} | {row['new_password']}")
-    if warnings:
-        parts.append("\n⚠️ Warnings:")
-        for w in warnings:
-            parts.append(f"  • {w}")
-    return "\n".join(parts)
+def _success_summary(rows):
+    lines = [f"✅ Success: {len(rows)} row(s) exported"]
+    for row in rows:
+        lines.append(f"  • {row['reset_link'][:70]}… → {row['country_code']} | {row['new_password']}")
+    return "\n".join(lines)
+
+
+def _error_summary(warnings):
+    lines = ["⚠️ Errors:"]
+    for w in warnings:
+        lines.append(f"  • {w}")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -307,26 +308,27 @@ def _process_text(chat_id, text):
         if not warnings:
             bot.send_message(chat_id, _USAGE)
             return
-        bot.send_message(chat_id, "No valid reset links/emails found.\n\n" + _summary([], warnings))
+        bot.send_message(chat_id, _error_summary(warnings))
         return
 
     rows, resolve_warnings = resolve_requests(requests, global_password)
     warnings = warnings + resolve_warnings
 
     if not rows:
-        bot.send_message(chat_id, "Nothing to export.\n\n" + _summary([], warnings))
+        bot.send_message(chat_id, _error_summary(warnings))
         return
 
     csv_text = build_csv(rows)
     csv_bytes = csv_text.encode("utf-8-sig")
-    caption = _summary(rows, warnings)
 
     bot.send_document(
         chat_id,
         io.BytesIO(csv_bytes),
         visible_file_name="reset_bulk.csv",
-        caption=caption[:1024],
     )
+    bot.send_message(chat_id, _success_summary(rows))
+    if warnings:
+        bot.send_message(chat_id, _error_summary(warnings))
 
 
 def _handle_text(message):
