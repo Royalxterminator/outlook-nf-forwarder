@@ -40,7 +40,9 @@ _PASSWORD_KEYWORDS = ("password:", "pass:", "pass-", "pw:", "new_password:", "ne
 
 DEFAULT_COUNTRY = "US"
 RESET_WINDOW_HOURS = 1
-CC_WINDOW_DAYS = 30
+# No time limit for country-code lookups: scan the latest inbox messages
+# regardless of age so an account with an older Netflix email still resolves.
+_CC_ALL_TIME = datetime.min.replace(tzinfo=timezone.utc)
 
 ALLOWED_FILE = os.path.join(DATA_DIR, "reset_bot_allowed.json")
 ALLOWED_USERS = set()
@@ -199,10 +201,6 @@ def lookup_reset_for_email(email):
     return None, None, "No reset email found for this address."
 
 
-def _cc_threshold():
-    return datetime.now(timezone.utc) - timedelta(days=CC_WINDOW_DAYS)
-
-
 def lookup_country_for_email(email):
     """Return (region, error) for an account email address.
 
@@ -216,7 +214,7 @@ def lookup_country_for_email(email):
         return None, "Mailbox lookup failed."
     if mailbox is None:
         return None, error or "No mailbox configured for this address."
-    threshold = _cc_threshold()
+    threshold = _CC_ALL_TIME
     try:
         payloads = mailbox_manager.fetch_matching_payloads(mailbox, mode, email.strip().lower(), threshold)
     except Exception as exc:
