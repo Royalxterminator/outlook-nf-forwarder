@@ -201,30 +201,65 @@ def lookup_reset_for_email(email):
     return None, None, "No reset email found for this address."
 
 
-def lookup_country_for_email(email):
-    """Return (region, error) for an account email address.
+def resolve_countries_for_emails(emails):
+    """Resolve Netflix country codes for many emails efficiently.
 
-    Searches the connected mailbox for any Netflix email (SRC footer) belonging
-    to this address and returns its account country code.
+    Emails are grouped by mailbox so each mailbox's inbox is listed only once,
+    then every email is matched against that single list. Returns
+    ``{email: (region|None, error|None)}``.
     """
-    try:
-        mailbox, mode, error = mailbox_manager.resolve_mailbox_for_term(email)
-    except Exception as exc:
-        logger.warning("reset_csv_bot: cc resolve failed for %s: %s", email, exc)
-        return None, "Mailbox lookup failed."
-    if mailbox is None:
-        return None, error or "No mailbox configured for this address."
-    threshold = _CC_ALL_TIME
-    try:
-        payloads = mailbox_manager.fetch_matching_payloads(mailbox, mode, email.strip().lower(), threshold)
-    except Exception as exc:
-        return None, f"Mailbox error: {exc}"
-    for payload in payloads:
-        body = payload.get("text") or ""
-        region = extractors.extract_account_region(body)
-        if region:
-            return region, None
-    return None, "No Netflix email found for this address."
+    results = {}
+    groups = {}
+    for email in emails:
+        try:
+            mailbox, mode, error = mailbox_manager.resolve_mailbox_for_term(email)
+        except Exception as exc:
+            logger.warning("reset_csv_bot: cc resolve failed for %s: %s", email, exc)
+            results[email] = (None, "Mailbox lookup failed.")
+            continue
+        if mailbox is None:
+            results[email] = (None, error or "No mailbox configured for this address.")
+            continue
+        groups.setdefault(mailbox["id"], {"mailbox": mailbox, "emails": []})
+        groups[mailbox["id"]]["emails"].append((email, mode))
+
+    for _mailbox_id, group in groups.items():
+        mailbox = group["mailbox"]
+        try:
+            messages = mailbox_manager.list_recent_messages(mailbox, _CC_ALL_TIME)
+            for message in messages:
+                message["mailbox_email"] = mailbox["email"]
+        except Exception as exc:
+            logger.warning("reset_csv_bot: cc listing failed for %s: %s", mailbox.get("email"), exc)
+            for email, _mode in group["emails"]:
+                results[email] = (None, f"Mailbox error: {exc}")
+            continue
+
+        for email, mode in group["emails"]:
+            matched = [
+                message for message in messages
+                if mailbox_manager.message_matches(message, mode, email.lower())
+            ]
+            region = None
+            error = None
+            for message in matched:
+                try:
+                    payload = mailbox_manager.download_message_payload(mailbox, message)
+                except Exception as exc:
+                    error = f"Mailbox error: {exc}"
+                    break
+                body = payload.get("text") or ""
+                region = extractors.extract_account_region(body)
+                if region:
+                    break
+            if region:
+                results[email] = (region, None)
+            elif error:
+                results[email] = (None, error)
+            else:
+                results[email] = (None, "No Netflix email found for this address.")
+
+    return results
 
 
 # --------------------------------------------------------------------------
@@ -526,34 +561,29 @@ def _process_cc(chat_id, text):
         bot.send_message(chat_id, _CC_USAGE)
         return
 
-    total = len(emails)
-    progress_msg = bot.send_message(chat_id, f"⏳ Looking up country codes… {_progress_bar(0, total)}")
+    progress_msg = bot.send_message(chat_id, "⏳ Looking up country codes…")
 
-    results = []
-    errors = []
-    for idx, email in enumerate(emails, start=1):
-        try:
-            region, error = lookup_country_for_email(email)
-        except Exception as exc:
-            logger.exception("reset_csv_bot: cc lookup failed for %s", email)
-            region, error = None, f"Unexpected error: {exc}"
-        if region:
-            results.append((email, region.upper()))
-        else:
-            errors.append(f"{email}: {error or 'no country code found'}")
-        try:
-            bot.edit_message_text(
-                f"⏳ Looking up country codes… {_progress_bar(idx, total)}",
-                chat_id,
-                progress_msg.message_id,
-            )
-        except Exception as exc:
-            logger.debug("reset_csv_bot: cc progress edit failed: %s", exc)
+    try:
+        lookup = resolve_countries_for_emails(emails)
+    except Exception as exc:
+        logger.exception("reset_csv_bot: cc lookup failed")
+        bot.delete_message(chat_id, progress_msg.message_id)
+        bot.send_message(chat_id, f"Error: {exc}")
+        return
 
     try:
         bot.delete_message(chat_id, progress_msg.message_id)
     except Exception as exc:
         logger.debug("reset_csv_bot: cc progress delete failed: %s", exc)
+
+    results = []
+    errors = []
+    for email in emails:
+        region, error = lookup.get(email, (None, "no country code found"))
+        if region:
+            results.append((email, region.upper()))
+        else:
+            errors.append(f"{email}: {error or 'no country code found'}")
 
     if not results:
         lines = ["⚠️ No country codes found:"]
