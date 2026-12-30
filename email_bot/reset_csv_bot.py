@@ -40,6 +40,7 @@ _PASSWORD_KEYWORDS = ("password:", "pass:", "pass-", "pw:", "new_password:", "ne
 
 DEFAULT_COUNTRY = "US"
 RESET_WINDOW_HOURS = 1
+CC_WINDOW_DAYS = 30
 
 ALLOWED_FILE = os.path.join(DATA_DIR, "reset_bot_allowed.json")
 ALLOWED_USERS = set()
@@ -196,6 +197,36 @@ def lookup_reset_for_email(email):
             region = extractors.extract_account_region(body)
             return link, region, None
     return None, None, "No reset email found for this address."
+
+
+def _cc_threshold():
+    return datetime.now(timezone.utc) - timedelta(days=CC_WINDOW_DAYS)
+
+
+def lookup_country_for_email(email):
+    """Return (region, error) for an account email address.
+
+    Searches the connected mailbox for any Netflix email (SRC footer) belonging
+    to this address and returns its account country code.
+    """
+    try:
+        mailbox, mode, error = mailbox_manager.resolve_mailbox_for_term(email)
+    except Exception as exc:
+        logger.warning("reset_csv_bot: cc resolve failed for %s: %s", email, exc)
+        return None, "Mailbox lookup failed."
+    if mailbox is None:
+        return None, error or "No mailbox configured for this address."
+    threshold = _cc_threshold()
+    try:
+        payloads = mailbox_manager.fetch_matching_payloads(mailbox, mode, email.strip().lower(), threshold)
+    except Exception as exc:
+        return None, f"Mailbox error: {exc}"
+    for payload in payloads:
+        body = payload.get("text") or ""
+        region = extractors.extract_account_region(body)
+        if region:
+            return region, None
+    return None, "No Netflix email found for this address."
 
 
 # --------------------------------------------------------------------------
@@ -393,7 +424,9 @@ _USAGE = (
 _HELP = (
     "📋 Commands:\n"
     "/reset — build reset CSV\n"
+    "/cc — lookup Netflix country code for email(s)\n"
     "/help — show commands\n"
+    "/cmds — show commands\n"
     "/allow <user_id> — grant access (owner)\n"
     "/remove <user_id> — revoke access (owner)\n"
     "/allowed — list allowed users (owner)"
@@ -454,6 +487,106 @@ def _process_text(chat_id, text):
     bot.send_message(chat_id, _success_summary(rows))
     if warnings or retry_lines:
         bot.send_message(chat_id, _errors_and_retry(warnings, retry_lines))
+
+
+_CC_USAGE = (
+    "🌍 Country Code Lookup\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "Send /cc followed by one email (or paste several emails, one per line) and "
+    "I'll reply with the Netflix country code attached to each account:\n\n"
+    "  /cc lynncabrerairi42699@hotmail.com\n\n"
+    "Or bulk:\n\n"
+    "  /cc\n"
+    "  lynncabrerairi42699@hotmail.com\n"
+    "  seandavis6dw18091@hotmail.com\n\n"
+    "Country codes are auto-detected from the Netflix SRC footer in your "
+    "connected mailboxes."
+)
+
+
+def _parse_cc_input(text):
+    """Parse a /cc message into a list of emails plus per-line warnings."""
+    text = (text or "").strip()
+    text = re.sub(r"^/(?:cc|countrycode)(?:@\w+)?\s*", "", text, flags=re.IGNORECASE)
+    emails = []
+    warnings = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for token in _split_tokens(line):
+            if _EMAIL_RE.fullmatch(token):
+                emails.append(token)
+            else:
+                warnings.append(f"Not an email, skipped: {token!r}")
+    return emails, warnings
+
+
+def _process_cc(chat_id, text):
+    emails, warnings = _parse_cc_input(text)
+    if not emails:
+        bot.send_message(chat_id, _CC_USAGE)
+        return
+
+    total = len(emails)
+    progress_msg = bot.send_message(chat_id, f"⏳ Looking up country codes… {_progress_bar(0, total)}")
+
+    results = []
+    errors = []
+    for idx, email in enumerate(emails, start=1):
+        try:
+            region, error = lookup_country_for_email(email)
+        except Exception as exc:
+            logger.exception("reset_csv_bot: cc lookup failed for %s", email)
+            region, error = None, f"Unexpected error: {exc}"
+        if region:
+            results.append((email, region.upper()))
+        else:
+            errors.append(f"{email}: {error or 'no country code found'}")
+        try:
+            bot.edit_message_text(
+                f"⏳ Looking up country codes… {_progress_bar(idx, total)}",
+                chat_id,
+                progress_msg.message_id,
+            )
+        except Exception as exc:
+            logger.debug("reset_csv_bot: cc progress edit failed: %s", exc)
+
+    try:
+        bot.delete_message(chat_id, progress_msg.message_id)
+    except Exception as exc:
+        logger.debug("reset_csv_bot: cc progress delete failed: %s", exc)
+
+    if not results:
+        lines = ["⚠️ No country codes found:"]
+        for e in errors:
+            lines.append(f"  • {e}")
+        if warnings:
+            lines.append("")
+            lines.extend(f"  • {w}" for w in warnings)
+        bot.send_message(chat_id, "\n".join(lines))
+        return
+
+    body_lines = [f"{email} {code}" for email, code in results]
+    bot.send_message(chat_id, "```\n" + "\n".join(body_lines) + "\n```", parse_mode="Markdown")
+
+    if errors or warnings:
+        parts = []
+        if errors:
+            parts.append("⚠️ Could not resolve:")
+            parts.extend(f"  • {e}" for e in errors)
+        if warnings:
+            if parts:
+                parts.append("")
+            parts.extend(f"  • {w}" for w in warnings)
+        bot.send_message(chat_id, "\n".join(parts))
+
+
+def _handle_cc(message):
+    if not can_use(message.chat.id):
+        bot.reply_to(message, "⛔ You don't have access to this tool.")
+        return
+    _process_cc(message.chat.id, message.text)
 
 
 def _handle_text(message):
@@ -531,7 +664,7 @@ def register_handlers():
     if not bot:
         return
 
-    @bot.message_handler(commands=["help"])
+    @bot.message_handler(commands=["help", "cmds"])
     def _cmd_help(message):
         if can_use(message.chat.id):
             bot.reply_to(message, _HELP)
@@ -540,6 +673,14 @@ def register_handlers():
     def _cmd_reset(message):
         if can_use(message.chat.id):
             bot.reply_to(message, _USAGE)
+
+    @bot.message_handler(commands=["cc", "countrycode"])
+    def _cmd_cc(message):
+        try:
+            _handle_cc(message)
+        except Exception as exc:
+            logger.exception("reset_csv_bot: cc handler failed")
+            bot.reply_to(message, f"Error: {exc}")
 
     @bot.message_handler(commands=["allow"])
     def _cmd_allow(message):
